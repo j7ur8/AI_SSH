@@ -25,3 +25,6 @@ ai-ssh-updater.key*
 
 # Local agent harness state.
 .zcode/
+
+# Local build output of the musl/static build script
+/build-out/

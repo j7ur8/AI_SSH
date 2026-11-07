@@ -139,8 +139,6 @@ pub struct Config {
     pub reconnect_attempts: u64,
     #[serde(default = "default_reconnect_backoff")]
     pub reconnect_backoff_seconds: u64,
-    pub quit_daemon_on_app_exit: bool,
-    pub launch_at_login: bool,
     #[serde(default)]
     pub targets: Vec<Target>,
 }
@@ -205,8 +203,6 @@ impl Config {
             recording_limit_mib: default_recording(),
             reconnect_attempts: default_reconnect_attempts(),
             reconnect_backoff_seconds: default_reconnect_backoff(),
-            quit_daemon_on_app_exit: false,
-            launch_at_login: false,
             targets: Vec::new(),
         }
     }
@@ -397,36 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_config_without_required_app_settings() {
-        let root = std::env::temp_dir().join(format!(
-            "aissh-required-settings-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let paths = Paths::under(root);
-        paths.ensure().unwrap();
-        fs::write(
-            &paths.config,
-            concat!(
-                "version = 1\n",
-                "retention_days = 30\n",
-                "idle_timeout_seconds = 1800\n",
-                "connect_timeout_seconds = 15\n",
-                "keepalive_seconds = 30\n",
-                "recording_limit_mib = 500\n",
-            ),
-        )
-        .unwrap();
-        permissions::restrict(&paths.config, 0o600).unwrap();
-
-        let error = Config::load(&paths).unwrap_err().to_string();
-        assert!(error.contains("missing field `quit_daemon_on_app_exit`"));
-        fs::remove_dir_all(&paths.root).unwrap();
-    }
-
-    #[test]
     fn saves_and_loads_every_editable_setting() {
         let root = std::env::temp_dir().join(format!(
             "aissh-roundtrip-{}",
@@ -450,8 +416,6 @@ mod tests {
             recording_limit_mib: 750,
             reconnect_attempts: 3,
             reconnect_backoff_seconds: 5,
-            quit_daemon_on_app_exit: true,
-            launch_at_login: true,
             targets: vec![
                 Target {
                     id: "password-host".into(),
@@ -486,8 +450,6 @@ mod tests {
         assert_eq!(loaded.recording_limit_mib, 750);
         assert_eq!(loaded.reconnect_attempts, 3);
         assert_eq!(loaded.reconnect_backoff_seconds, 5);
-        assert!(loaded.quit_daemon_on_app_exit);
-        assert!(loaded.launch_at_login);
         assert_eq!(loaded.targets.len(), 2);
         assert_eq!(loaded.targets[0].port, 2222);
         assert!(matches!(
@@ -524,8 +486,6 @@ mod tests {
                 "connect_timeout_seconds = 15\n",
                 "keepalive_seconds = 30\n",
                 "recording_limit_mib = 500\n",
-                "quit_daemon_on_app_exit = false\n",
-                "launch_at_login = false\n",
             ),
         )
         .unwrap();

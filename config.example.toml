@@ -7,7 +7,6 @@ recording_limit_mib = 500
 # A session whose SSH transport dropped is reconnected on the next command.
 reconnect_attempts = 1
 reconnect_backoff_seconds = 2
-quit_daemon_on_app_exit = false
-launch_at_login = false
 
-# Targets are created and edited in AI SSH.app.
+# Targets are edited directly in this file; run `ReloadConfig` (or restart
+# `aisshd`) after changing them.
