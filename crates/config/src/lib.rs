@@ -139,6 +139,13 @@ pub struct Config {
     pub reconnect_attempts: u64,
     #[serde(default = "default_reconnect_backoff")]
     pub reconnect_backoff_seconds: u64,
+    /// Desktop-app settings. Kept in the shared schema so a configuration
+    /// written by the UI and one written by the headless helpers remain
+    /// readable by both. The daemon itself never reads either field.
+    #[serde(default)]
+    pub quit_daemon_on_app_exit: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
     #[serde(default)]
     pub targets: Vec<Target>,
 }
@@ -203,6 +210,8 @@ impl Config {
             recording_limit_mib: default_recording(),
             reconnect_attempts: default_reconnect_attempts(),
             reconnect_backoff_seconds: default_reconnect_backoff(),
+            quit_daemon_on_app_exit: false,
+            launch_at_login: false,
             targets: Vec::new(),
         }
     }
@@ -388,6 +397,8 @@ mod tests {
         assert!(!Config::ensure_exists(&paths).unwrap());
         let config = Config::load(&paths).unwrap();
         assert!(config.targets.is_empty());
+        assert!(!config.quit_daemon_on_app_exit);
+        assert!(!config.launch_at_login);
         assert!(permissions::check(&paths.config, 0o600).is_ok());
         fs::remove_dir_all(&paths.root).unwrap();
     }
@@ -416,6 +427,8 @@ mod tests {
             recording_limit_mib: 750,
             reconnect_attempts: 3,
             reconnect_backoff_seconds: 5,
+            quit_daemon_on_app_exit: true,
+            launch_at_login: true,
             targets: vec![
                 Target {
                     id: "password-host".into(),
@@ -450,6 +463,8 @@ mod tests {
         assert_eq!(loaded.recording_limit_mib, 750);
         assert_eq!(loaded.reconnect_attempts, 3);
         assert_eq!(loaded.reconnect_backoff_seconds, 5);
+        assert!(loaded.quit_daemon_on_app_exit);
+        assert!(loaded.launch_at_login);
         assert_eq!(loaded.targets.len(), 2);
         assert_eq!(loaded.targets[0].port, 2222);
         assert!(matches!(
@@ -494,6 +509,10 @@ mod tests {
         let config = Config::load(&paths).unwrap();
         assert_eq!(config.reconnect_attempts, 1);
         assert_eq!(config.reconnect_backoff_seconds, 2);
+        // A configuration written by the headless helpers carries neither
+        // desktop setting; both must fall back to false rather than fail.
+        assert!(!config.quit_daemon_on_app_exit);
+        assert!(!config.launch_at_login);
         fs::remove_dir_all(&paths.root).unwrap();
     }
 

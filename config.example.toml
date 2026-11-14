@@ -8,5 +8,11 @@ recording_limit_mib = 500
 reconnect_attempts = 1
 reconnect_backoff_seconds = 2
 
-# Targets are edited directly in this file; run `ReloadConfig` (or restart
-# `aisshd`) after changing them.
+# Desktop-app settings. The headless daemon and MCP server never read them; they
+# are part of the shared schema so a file edited here and one edited in the UI
+# stay readable by both.
+quit_daemon_on_app_exit = false
+launch_at_login = false
+
+# Targets can be edited here or in the desktop app. After a manual change run
+# `ReloadConfig` (or restart `aisshd`).
