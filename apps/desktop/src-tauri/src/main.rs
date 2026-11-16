@@ -269,9 +269,17 @@ async fn wait_for_daemon(paths: &Paths) -> bool {
 }
 
 /// Directory names a packaged app may keep its helpers in.
+///
+/// Windows installs them at the install root, which is also the resource
+/// directory there. macOS keeps them under the resource directory's `binaries`
+/// subdirectory. The crate's own `binaries` directory is the development
+/// fallback in both cases.
 fn helper_directories(app: &tauri::App) -> Vec<PathBuf> {
     let mut directories = Vec::new();
     if let Ok(resources) = app.path().resource_dir() {
+        #[cfg(windows)]
+        directories.push(resources);
+        #[cfg(not(windows))]
         directories.push(resources.join("binaries"));
     }
     directories.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries"));
@@ -282,10 +290,43 @@ fn helper_directories(app: &tauri::App) -> Vec<PathBuf> {
 /// by its extension, so both the staged and the installed helper need one.
 const EXECUTABLE_SUFFIX: &str = if cfg!(windows) { ".exe" } else { "" };
 
-/// The name a helper is installed under inside the configuration's `bin`
-/// directory.
+/// The file name a helper is installed under: at the install root on Windows,
+/// and inside the configuration's `bin` directory on macOS.
 fn installed_helper_name(name: &str) -> String {
     format!("{name}{EXECUTABLE_SUFFIX}")
+}
+
+/// Resolves a helper on Windows, where the installer places it beside the app
+/// executable. There is no runtime copy: the install directory is the program
+/// directory, and the adapter MCP clients are configured with lives there too.
+#[cfg(windows)]
+fn bundled_helper(app: &tauri::App, name: &str) -> Result<PathBuf, String> {
+    let directories = helper_directories(app);
+    let candidate = installed_helper_name(name);
+    for directory in &directories {
+        let path = directory.join(&candidate);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    Err(format!(
+        "helper {candidate} was not found; looked in [{}]",
+        directories
+            .iter()
+            .map(|directory| directory.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// Returns the daemon path and verifies that the MCP adapter is installed too,
+/// because an MCP client is configured with that path rather than launched from
+/// the app.
+#[cfg(windows)]
+fn resolve_helpers(app: &tauri::App, _paths: &Paths) -> AnyResult<PathBuf> {
+    let daemon = bundled_helper(app, "aisshd").map_err(anyhow::Error::msg)?;
+    bundled_helper(app, "aissh-mcp").map_err(anyhow::Error::msg)?;
+    Ok(daemon)
 }
 
 /// Architectures this process could be running as, native first.
@@ -308,6 +349,7 @@ fn runtime_arches() -> &'static [&'static str] {
 /// into this binary. A universal macOS build additionally stages one helper per
 /// architecture, and a lipo'd helper is accepted too, so the packaged name is
 /// matched in that order before falling back to the other architecture.
+#[cfg(not(windows))]
 fn helper_candidates(name: &str) -> Vec<String> {
     let native = format!(
         "{name}-{}{EXECUTABLE_SUFFIX}",
@@ -330,6 +372,7 @@ fn helper_candidates(name: &str) -> Vec<String> {
     }
 }
 
+#[cfg(not(windows))]
 fn bundled_helper(app: &tauri::App, name: &str) -> Result<PathBuf, String> {
     let directories = helper_directories(app);
     let candidates = helper_candidates(name);
@@ -352,9 +395,8 @@ fn bundled_helper(app: &tauri::App, name: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// Gives an installed helper the mode Unix needs to execute it. Windows has no
-/// mode, and the helpers already live in a directory `Paths::ensure` restricted
-/// to the owner.
+/// Gives an installed helper the mode Unix needs to execute it. The Windows
+/// helpers are installed by the NSIS installer rather than copied by the app.
 #[cfg(unix)]
 fn restrict_helper(path: &Path) -> AnyResult<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -362,85 +404,8 @@ fn restrict_helper(path: &Path) -> AnyResult<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn restrict_helper(_path: &Path) -> AnyResult<()> {
-    Ok(())
-}
-
-/// Moves `temp` into place over `destination`.
 #[cfg(not(windows))]
-fn replace_helper(temp: &Path, destination: &Path) -> AnyResult<()> {
-    // Renaming over the destination is atomic, so a reader never sees a partial
-    // helper.
-    fs::rename(temp, destination)?;
-    Ok(())
-}
-
-/// Windows refuses to overwrite a program that is currently running, but it does
-/// allow that program to be renamed out of the way, so the old helper is parked
-/// under a name of its own and removed once whichever process held it exits.
-#[cfg(windows)]
-fn replace_helper(temp: &Path, destination: &Path) -> AnyResult<()> {
-    let displaced = displaced_path(destination);
-    if destination.exists() {
-        fs::rename(destination, &displaced).with_context(|| {
-            format!(
-                "cannot move the previous helper {} aside",
-                destination.display()
-            )
-        })?;
-    }
-    fs::rename(temp, destination)?;
-    let _ = fs::remove_file(&displaced);
-    Ok(())
-}
-
-/// The name a superseded helper is parked under.
-///
-/// It carries the process id and a timestamp so that two replacements can never
-/// want the same name. A parked file that a running daemon still holds cannot be
-/// deleted, and moving the next helper onto a name that is already taken would
-/// fail the install instead of the delete.
-#[cfg(windows)]
-fn displaced_path(destination: &Path) -> PathBuf {
-    let name = destination
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or_default();
-    destination.with_file_name(format!("{name}.replaced-{}-{stamp}", std::process::id()))
-}
-
-/// Removes the helpers earlier replacements parked, which could not be deleted at
-/// the time because a running process still held them. Retried on every launch so
-/// the directory converges instead of accumulating them.
-#[cfg(windows)]
-fn sweep_displaced(destination: &Path) {
-    let (Some(directory), Some(name)) = (destination.parent(), destination.file_name()) else {
-        return;
-    };
-    let prefix = format!("{}.replaced-", name.to_string_lossy());
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn sweep_displaced(_destination: &Path) {}
-
 fn install_helper(source: &Path, destination: &Path) -> AnyResult<()> {
-    // A helper a previous run parked can only be removed once the process that
-    // held it has exited, so the sweep runs on every launch rather than only when
-    // the binary changes.
-    sweep_displaced(destination);
     if destination.exists() && fs::read(source)? == fs::read(destination)? {
         restrict_helper(destination)?;
         return Ok(());
@@ -454,10 +419,13 @@ fn install_helper(source: &Path, destination: &Path) -> AnyResult<()> {
         )
     })?;
     restrict_helper(&temp)?;
-    replace_helper(&temp, destination)?;
+    // Renaming over the destination is atomic, so a reader never sees a partial
+    // helper.
+    fs::rename(&temp, destination)?;
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn install_bundled_helpers(app: &tauri::App, paths: &Paths) -> AnyResult<()> {
     for name in ["aisshd", "aissh-mcp"] {
         let destination = paths.bin.join(installed_helper_name(name));
@@ -474,9 +442,17 @@ fn install_bundled_helpers(app: &tauri::App, paths: &Paths) -> AnyResult<()> {
     Ok(())
 }
 
-fn start_daemon(paths: &Paths) -> AnyResult<()> {
-    let executable = paths.bin.join(installed_helper_name("aisshd"));
-    if !executable.exists() {
+/// Windows reads the helpers from the install directory; macOS installs the
+/// bundled copies into the configuration's `bin` directory and returns that
+/// path.
+#[cfg(not(windows))]
+fn resolve_helpers(app: &tauri::App, paths: &Paths) -> AnyResult<PathBuf> {
+    install_bundled_helpers(app, paths)?;
+    Ok(paths.bin.join(installed_helper_name("aisshd")))
+}
+
+fn start_daemon(paths: &Paths, executable: &Path) -> AnyResult<()> {
+    if !executable.is_file() {
         bail!("daemon executable is missing at {}", executable.display());
     }
     let stdout = fs::OpenOptions::new()
@@ -753,7 +729,12 @@ fn finish_startup(app: tauri::AppHandle, paths: Paths, created_config: bool) {
     }
 }
 
-fn request_daemon_start(app: tauri::AppHandle, paths: Paths, created_config: bool) {
+fn request_daemon_start(
+    app: tauri::AppHandle,
+    paths: Paths,
+    created_config: bool,
+    daemon: PathBuf,
+) {
     let decision_handle = app.clone();
     app.dialog()
         .message("AI SSH 后台服务尚未运行。是否授权启动本地 aisshd 服务？")
@@ -771,7 +752,7 @@ fn request_daemon_start(app: tauri::AppHandle, paths: Paths, created_config: boo
                     let startup_handle = decision_handle.clone();
                     tauri::async_runtime::spawn(async move {
                         if !daemon_ready(&paths).await {
-                            if let Err(error) = start_daemon(&paths) {
+                            if let Err(error) = start_daemon(&paths, &daemon) {
                                 show_startup_error(
                                     startup_handle,
                                     format!("后台服务启动失败：\n{error}"),
@@ -851,13 +832,19 @@ fn main() {
                 );
                 return Ok(());
             }
-            if let Err(error) = install_bundled_helpers(app, &paths) {
-                show_startup_error(app.handle().clone(), format!("无法安装后台组件：\n{error}"));
-                return Ok(());
-            }
+            let daemon = match resolve_helpers(app, &paths) {
+                Ok(daemon) => daemon,
+                Err(error) => {
+                    show_startup_error(
+                        app.handle().clone(),
+                        format!("无法准备后台组件：\n{error}"),
+                    );
+                    return Ok(());
+                }
+            };
 
             if !tauri::async_runtime::block_on(daemon_ready(&paths)) {
-                request_daemon_start(app.handle().clone(), paths, created_config);
+                request_daemon_start(app.handle().clone(), paths, created_config, daemon);
                 return Ok(());
             }
             initialize_ui(app.handle(), &paths, created_config)?;
@@ -949,6 +936,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn helper_candidates_never_repeat_a_name() {
         for name in ["aisshd", "aissh-mcp"] {
@@ -1002,18 +990,12 @@ mod tests {
     }
 
     /// Windows runs a program by name only when it carries the extension it
-    /// resolves executables by.
+    /// resolves executables by, and the installer puts it at the install root.
     #[cfg(windows)]
     #[test]
     fn helpers_are_installed_under_a_name_windows_resolves() {
         for name in ["aisshd", "aissh-mcp"] {
             assert_eq!(installed_helper_name(name), format!("{name}.exe"));
-            assert!(
-                helper_candidates(name)
-                    .iter()
-                    .all(|candidate| candidate.ends_with(".exe")),
-                "a staged helper must keep the extension it was built with"
-            );
         }
     }
 
@@ -1022,52 +1004,5 @@ mod tests {
     fn helpers_are_installed_without_an_extension() {
         assert_eq!(installed_helper_name("aisshd"), "aisshd");
         assert_eq!(installed_helper_name("aissh-mcp"), "aissh-mcp");
-    }
-
-    /// The parked name has to be unique, because a file a running daemon still
-    /// holds cannot be deleted and a second replacement must not fail trying to
-    /// take a name that is already in use.
-    #[cfg(windows)]
-    #[test]
-    fn a_parked_helper_has_a_name_of_its_own() {
-        let destination = Path::new(r"C:\config\bin\aisshd.exe");
-        let parked = displaced_path(destination);
-
-        assert_ne!(parked, destination);
-        assert_eq!(parked.parent(), destination.parent());
-        assert!(
-            parked
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("aisshd.exe.replaced-"),
-            "{}",
-            parked.display()
-        );
-    }
-
-    /// The sweep is what keeps parked helpers from accumulating across upgrades,
-    /// and it has to leave everything else in the directory alone.
-    #[cfg(windows)]
-    #[test]
-    fn a_launch_sweeps_the_helpers_earlier_launches_parked() {
-        let directory = std::env::temp_dir().join(format!("aissh-sweep-{}", std::process::id()));
-        fs::create_dir_all(&directory).unwrap();
-        let destination = directory.join("aisshd.exe");
-        fs::write(&destination, b"current").unwrap();
-        let parked = directory.join("aisshd.exe.replaced-1-2");
-        fs::write(&parked, b"superseded").unwrap();
-        let other_helper = directory.join("aissh-mcp.exe.replaced-1-2");
-        fs::write(&other_helper, b"another helper").unwrap();
-
-        sweep_displaced(&destination);
-
-        assert!(!parked.exists(), "a parked helper must be removed");
-        assert!(destination.exists(), "the installed helper must survive");
-        assert!(
-            other_helper.exists(),
-            "the sweep must only touch the helper it names"
-        );
-        fs::remove_dir_all(&directory).unwrap();
     }
 }

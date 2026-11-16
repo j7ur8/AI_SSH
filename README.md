@@ -49,9 +49,9 @@ After the app is running, click the AI SSH icon in the macOS menu bar — or the
 
 Targets and credentials can be edited in the app's **Configuration** tab. Private keys must be placed in `~/.aissh/keys` with mode `0600`, or on Windows with an ACL only your account can read. Copying a key into that directory is enough there, because the directory carries an inheritable owner-only DACL.
 
-The legacy `scripts/install-local.sh` command installs `aisshd` as a login LaunchAgent on macOS. `scripts/install-local.ps1` is its Windows counterpart and adds a logon entry under the current user. Neither is required for normal desktop development because the app installs and starts its bundled helper automatically.
+The legacy `scripts/install-local.sh` command installs `aisshd` as a login LaunchAgent on macOS. `scripts/install-local.ps1` is its Windows counterpart and adds a logon entry under the current user. Neither is required for normal desktop development: the app starts its bundled helper automatically. The Windows installer places both helpers at the app's install directory; the macOS app installs them into `~/.aissh/bin`.
 
-`aissh-mcp` and `aisshd` are versioned together: both exchange protocol version 3, and a mismatch is refused with `PROTOCOL_MISMATCH` rather than half-working. After rebuilding, reinstall both helpers in `~/.aissh/bin` and restart the daemon (and rebuild the desktop app, which bundles its own copies).
+`aissh-mcp` and `aisshd` are versioned together: both exchange protocol version 3, and a mismatch is refused with `PROTOCOL_MISMATCH` rather than half-working. After rebuilding, replace both helpers and restart the daemon. On Windows the installer does that when it upgrades the app; the macOS app and the headless scripts use `~/.aissh/bin`.
 
 Configure an MCP client with the stable executable path:
 
@@ -65,7 +65,7 @@ Configure an MCP client with the stable executable path:
 }
 ```
 
-On Windows the same path is `C:\Users\YOUR_USER\.aissh\bin\aissh-mcp.exe`.
+On Windows the MCP adapter lives in the AI SSH install directory, for example `C:\Program Files\AI SSH\aissh-mcp.exe`.
 
 ## Headless deployment
 
@@ -214,7 +214,7 @@ The Windows installer is unsigned as well, so SmartScreen warns on first run. Si
 
 ### How the app carries its helpers
 
-`npm run prepare:helpers` builds `aisshd` and `aissh-mcp` and stages them into `src-tauri/binaries`, which the bundle ships as a resource. A universal build stages one helper per architecture, and the app installs whichever one matches the machine it runs on, so a single download is native on both. `scripts/prepare-helpers.mjs --target universal-apple-darwin` does that staging by hand; `AISSH_HELPER_TARGET` does the same for `npm run tauri build`.
+`npm run prepare:helpers` builds `aisshd` and `aissh-mcp` and stages them into `src-tauri/binaries`, which the bundle ships as a resource. On Windows the files are staged under their plain names and the installer copies them to the install root, beside `ai-ssh-desktop.exe`, so an MCP client points at the same directory as the app. On macOS a universal build stages one helper per architecture, and the app installs whichever one matches the machine it runs on into `~/.aissh/bin`, so a single download is native on both. `scripts/prepare-helpers.mjs --target universal-apple-darwin` does that staging by hand; `AISSH_HELPER_TARGET` does the same for `npm run tauri build`.
 
 CI runs in `.github/workflows/ci.yml`: hermetic Rust checks, a job that starts a real `sshd` and runs the SFTP and MCP integration harnesses against it, the desktop app type-check and native tests, and a static `x86_64-unknown-linux-musl` build of the headless helpers.
 

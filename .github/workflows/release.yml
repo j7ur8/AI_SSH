@@ -340,10 +340,10 @@ jobs:
           setup=$(ls "${bundle}"/*-setup.exe)
           test -f "${setup}" || { echo "no installer at ${setup}" >&2; exit 1; }
 
-          # The app installs whichever staged helper matches the machine, so the
-          # MSVC triple this runner builds is the one that has to be present.
+          # The app runs them from the install root, so the staged files carry
+          # the plain names the resource map installs.
           for name in aisshd aissh-mcp; do
-            helper="src-tauri/binaries/${name}-x86_64-pc-windows-msvc.exe"
+            helper="src-tauri/binaries/${name}.exe"
             test -f "${helper}" || { echo "missing helper ${helper}" >&2; exit 1; }
           done
 
@@ -511,10 +511,15 @@ jobs:
              **More info > Run anyway**.
           3. Approve the dialog that starts \`aisshd\`, then add a target in the
              Configuration tab (or edit \`%USERPROFILE%\.aissh\config.toml\`).
-          4. Point an MCP client at \`%USERPROFILE%\.aissh\bin\aissh-mcp.exe\`.
+          4. Point an MCP client at \`aissh-mcp.exe\` in the AI SSH install
+             directory, for example \`C:\Program Files\AI SSH\aissh-mcp.exe\`.
 
-          The app reinstalls \`aisshd\` and \`aissh-mcp\` under \`~/.aissh/bin\` on every
-          launch, so installing over an older version upgrades both.
+          On Windows the installer places \`aisshd.exe\` and \`aissh-mcp.exe\` beside
+          the app and updates them with it, removing the copies earlier versions
+          kept under \`%USERPROFILE%\.aissh\bin\`. Upgrading stops the running daemon
+          briefly, because Windows will not replace a running executable. On macOS
+          the app reinstalls the helpers under \`~/.aissh/bin\` on every launch, so
+          installing over an older version upgrades both.
 
           ### Updating
 

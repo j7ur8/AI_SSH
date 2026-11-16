@@ -98,11 +98,21 @@ function stageWebView2Loader(triple) {
   console.log(`Prepared ${destination}`);
 }
 
+// On Windows the helpers are installed at the install root under their plain
+// names, because that is the path MCP clients are configured with. macOS keeps
+// the target-triple suffix: a universal build has to carry one native helper per
+// architecture, and the app picks the matching one at runtime.
+function stagedName(name, triple) {
+  return process.platform === "win32"
+    ? `${name}${EXECUTABLE_SUFFIX}`
+    : `${name}-${triple}${EXECUTABLE_SUFFIX}`;
+}
+
 function stage(triple) {
   const releaseDir = join(projectRoot, "target", triple, "release");
   for (const name of HELPERS) {
     const source = join(releaseDir, `${name}${EXECUTABLE_SUFFIX}`);
-    const destination = join(binariesDir, `${name}-${triple}${EXECUTABLE_SUFFIX}`);
+    const destination = join(binariesDir, stagedName(name, triple));
     copyFileSync(source, destination);
     // The mode is what stops another account from replacing a staged helper.
     // Windows has no mode; the directory helpers are installed into carries an
