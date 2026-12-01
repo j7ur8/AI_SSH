@@ -1,6 +1,6 @@
 # AI SSH
 
-AI SSH is a local SSH session service for macOS and Windows. AI clients use the `aissh-mcp` stdio server; the MCP process delegates all connection ownership to `aisshd` over a same-user local endpoint — a Unix socket on macOS, a named pipe on Windows. The Tauri desktop app observes active and historical sessions without sending terminal input.
+AI SSH is a local SSH session service for macOS and Windows. AI clients use the `aissh-mcp` stdio server; the MCP process delegates all connection ownership to `aisshd` over a same-user local endpoint — a Unix socket on macOS, a named pipe on Windows. The Tauri desktop app observes active and historical sessions, and its CLI view opens interactive shells that run on the same daemon sessions.
 
 ## Security model
 

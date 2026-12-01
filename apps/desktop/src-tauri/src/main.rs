@@ -37,6 +37,11 @@ struct AppState {
     exit_in_progress: AtomicBool,
 }
 
+/// The handshake name the desktop CLI view identifies itself with. The daemon
+/// records it on created sessions, so CLI shells stay recognisable in the
+/// session list and can be re-attached after an app restart.
+const CLIENT_NAME_CLI: &str = "AI SSH CLI";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonPromptAction {
     Start,
@@ -60,6 +65,12 @@ fn dispatch_daemon_prompt(approved: bool, start: impl FnOnce(), exit: impl FnOnc
 
 impl AppState {
     async fn call(&self, request: Request) -> Result<ResponseData, String> {
+        self.call_as("AI SSH Menubar", request).await
+    }
+
+    /// Calls the daemon over a fresh connection, presenting `client_name` in
+    /// the handshake so the daemon can attribute sessions this call creates.
+    async fn call_as(&self, client_name: &str, request: Request) -> Result<ResponseData, String> {
         let mut stream = Stream::connect(&self.paths.endpoint())
             .await
             .map_err(|e| format!("aisshd unavailable: {e}"))?;
@@ -70,7 +81,7 @@ impl AppState {
                 request_id: handshake,
                 request: Request::Handshake {
                     protocol_version: PROTOCOL_VERSION,
-                    client_name: "AI SSH Menubar".into(),
+                    client_name: client_name.into(),
                 },
             },
         )
@@ -105,6 +116,27 @@ async fn targets(state: tauri::State<'_, AppState>) -> Result<ResponseData, Stri
     state.call(Request::TargetsList).await
 }
 #[tauri::command]
+async fn session_create(
+    state: tauri::State<'_, AppState>,
+    target_id: String,
+    purpose: String,
+) -> Result<ResponseData, String> {
+    // The CLI handshake name is what marks the session as re-attachable later.
+    state
+        .call_as(
+            CLIENT_NAME_CLI,
+            Request::SessionCreate { target_id, purpose },
+        )
+        .await
+}
+#[tauri::command]
+async fn session_close(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+) -> Result<ResponseData, String> {
+    state.call(Request::SessionClose { session_id }).await
+}
+#[tauri::command]
 async fn test_target(
     state: tauri::State<'_, AppState>,
     target_id: String,
@@ -137,14 +169,56 @@ async fn session_events(
     session_id: String,
     after_sequence: u64,
     max_bytes: usize,
+    wait_seconds: Option<u64>,
 ) -> Result<ResponseData, String> {
     state
         .call(Request::ShellRead {
             session_id,
             after_sequence,
             max_bytes,
-            // The observer polls on a timer; it never blocks the daemon.
-            wait_seconds: 0,
+            // The observer polls on a timer and never blocks the daemon; the
+            // interactive CLI view long-polls so keystroke echo stays tight.
+            wait_seconds: wait_seconds.unwrap_or(0),
+        })
+        .await
+}
+#[tauri::command]
+async fn shell_open(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    cols: u32,
+    rows: u32,
+    term: String,
+) -> Result<ResponseData, String> {
+    state
+        .call(Request::ShellOpen {
+            session_id,
+            cols,
+            rows,
+            term,
+        })
+        .await
+}
+#[tauri::command]
+async fn shell_write(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    data: Vec<u8>,
+) -> Result<ResponseData, String> {
+    state.call(Request::ShellWrite { session_id, data }).await
+}
+#[tauri::command]
+async fn shell_resize(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    cols: u32,
+    rows: u32,
+) -> Result<ResponseData, String> {
+    state
+        .call(Request::ShellResize {
+            session_id,
+            cols,
+            rows,
         })
         .await
 }
@@ -874,6 +948,11 @@ fn main() {
             sessions,
             session_status,
             session_events,
+            session_create,
+            session_close,
+            shell_open,
+            shell_write,
+            shell_resize,
             reload_config,
             config_get,
             config_save,

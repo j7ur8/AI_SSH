@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Local read-only AI SSH observer windows",
+  "description": "Local AI SSH observer and interactive CLI windows",
   "windows": ["main"],
   "permissions": ["core:default"]
 }

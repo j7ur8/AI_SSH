@@ -39,7 +39,7 @@ The local endpoint is a Unix socket at `~/.aissh/run/aisshd.sock` on Unix and a 
 | --- | --- |
 | `apps/mcp-server` | MCP lifecycle, 21 tool definitions, argument mapping, compact/full response shaping and the bounded `content[].text` rendering |
 | `apps/daemon` | Same-user local endpoint service, handshake, request dispatch, daemon lifecycle |
-| `apps/desktop` | React configuration UI and two-pane session history workspace with an embedded read-only xterm transcript |
+| `apps/desktop` | React configuration UI, two-pane session history workspace with an embedded read-only xterm transcript, and an interactive CLI view driving daemon PTY sessions |
 | `apps/desktop/src-tauri` | Native tray, dynamic macOS activation policy, helper installation/startup and Tauri-to-daemon bridge |
 | `crates/ipc` | Unix socket or named-pipe transport, plus the peer-identity check (peer UID, or the client's token user SID) |
 | `crates/config` | Path discovery, TOML schema, owner-only enforcement (mode bits or a DACL) and private-key path enforcement |

@@ -333,9 +333,159 @@ header {
 .terminal { flex: 1; min-height: 0; padding: 10px 8px; }
 .terminal .xterm { height: 100%; }
 
+.page-cli {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.page-cli > header,
+.page-cli > .error-banner { flex: 0 0 auto; }
+.cli-workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  overflow: hidden;
+}
+.cli-servers {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border-right: 1px solid #d9dddf;
+  padding: 16px 14px 16px 0;
+  overflow: hidden;
+}
+.cli-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.cli-tabbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: stretch;
+  gap: 3px;
+  padding: 6px 10px 0;
+  background: #fff;
+  border-bottom: 1px solid #d9dddf;
+  overflow-x: auto;
+}
+.cli-tab {
+  display: flex;
+  align-items: stretch;
+  max-width: 220px;
+  border: 1px solid #d9dddf;
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+  background: #f0f2f3;
+  overflow: hidden;
+}
+.cli-tab.active { background: #fff; }
+.cli-tab-select {
+  min-width: 0;
+  height: 32px;
+  padding: 0 4px 0 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  background: transparent;
+  color: #5b666c;
+  font-size: 12px;
+  cursor: pointer;
+}
+.cli-tab.active .cli-tab-select { color: #202529; font-weight: 600; }
+.cli-tab-select svg { flex: 0 0 auto; }
+.cli-tab-select span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cli-tab-close {
+  width: 22px;
+  height: 22px;
+  align-self: center;
+  margin-right: 6px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #879197;
+  cursor: pointer;
+  flex: 0 0 22px;
+}
+.cli-tab-close:hover { background: #e2e6e8; color: #c03c35; }
+.cli-tab-add {
+  width: 30px;
+  height: 30px;
+  align-self: center;
+  margin-left: 6px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid #d7dcde;
+  border-radius: 6px;
+  background: #fff;
+  color: #384247;
+  cursor: pointer;
+  flex: 0 0 30px;
+}
+.cli-tab-add:hover { background: #edf0f1; }
+.cli-tab-add:disabled { opacity: .45; cursor: default; }
+.cli-stage { position: relative; flex: 1 1 auto; min-height: 0; }
+.cli-panes { position: absolute; inset: 0; background: #111416; overflow: hidden; }
+.cli-pane { position: absolute; inset: 0; display: flex; flex-direction: column; visibility: hidden; }
+.cli-pane.visible { visibility: visible; }
+.cli-pane .terminal-shell { flex: 1 1 auto; margin: 0; border: 0; border-radius: 0; }
+.cli-ended {
+  flex: 0 0 auto;
+  min-height: 38px;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #fff5dc;
+  color: #755a13;
+  border-bottom: 1px solid #e7d08d;
+  font-size: 12px;
+}
+.cli-ended span { flex: 1 1 auto; }
+.cli-ended .primary, .cli-ended .secondary { height: 28px; padding: 0 10px; font-size: 11px; flex: 0 0 auto; }
+.cli-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: #879197;
+  font-size: 12px;
+}
+.primary.danger { border-color: #c03c35; background: #c03c35; }
+.primary.danger:hover { background: #a9342e; }
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  background: rgba(15, 19, 21, .45);
+}
+.modal {
+  width: 380px;
+  max-width: calc(100vw - 48px);
+  padding: 20px;
+  background: #fff;
+  border: 1px solid #d9dddf;
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(15, 19, 21, .18);
+}
+.modal h3 { margin: 0 0 8px; font-size: 15px; letter-spacing: 0; }
+.modal p { margin: 0 0 18px; color: #414b50; font-size: 12px; line-height: 1.5; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
 @media (max-width: 900px) {
   header, .config-view { padding-left: 16px; padding-right: 16px; }
   .sessions-workspace { grid-template-columns: 300px minmax(0, 1fr); }
+  .cli-workspace { grid-template-columns: 190px minmax(0, 1fr); }
   .sessions-pane-header, .session-row, .session-detail-header, .session-meta, .warning { padding-left: 14px; padding-right: 14px; }
   .app-settings { align-items: flex-start; flex-direction: column; gap: 10px; padding: 13px 0; }
   .runtime-settings { grid-template-columns: repeat(3, 1fr); }

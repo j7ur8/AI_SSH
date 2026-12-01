@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Terminal } from "@xterm/xterm";
+import type { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import {
   Activity,
@@ -20,122 +20,41 @@ import {
   TerminalSquare,
   Trash2,
 } from "lucide-react";
+import { CliView } from "./cli";
+import { createTerminal } from "./terminal";
+import type {
+  AppConfig,
+  Auth,
+  CliTab,
+  CommandStatus,
+  ResponseData,
+  Session,
+  SessionCommand,
+  SessionStatus,
+  TargetConfig,
+  TerminalEvent,
+} from "./types";
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-
-type SessionStatus =
-  | "connecting"
-  | "ready"
-  | "exec_running"
-  | "pty_open"
-  | "idle"
-  | "disconnected"
-  | "interrupted"
-  | "closed"
-  | "failed";
-
-type Session = {
-  id: string;
-  target_id: string;
-  target_name: string;
-  purpose: string;
-  client_name: string;
-  status: SessionStatus;
-  current_command: string | null;
-  last_exit_code: number | null;
-  recording_truncated: boolean;
-  host_fingerprint: string | null;
-  created_at: string;
-  updated_at: string;
-  closed_at: string | null;
-};
-
-type TerminalEvent = {
-  command_id: string | null;
-  sequence: number;
-  stream: "stdout" | "stderr" | "pty" | "system";
-  timestamp: string;
-  payload: number[];
-};
-
-type CommandStatus =
-  | "running"
-  | "completed"
-  | "failed"
-  | "timed_out"
-  | "cancelled"
-  /** The transport dropped before an exit status arrived. */
-  | "interrupted";
-
-type SessionCommand = {
-  id: string;
-  session_id: string;
-  command: string;
-  status: CommandStatus;
-  exit_code: number | null;
-  started_at: string;
-  finished_at: string | null;
-  last_sequence: number;
-  recording_truncated: boolean;
-  output_bytes: number;
-};
-
-type Auth =
-  | { type: "password"; password: string }
-  | { type: "private_key"; path: string; passphrase: string | null };
-
-type TargetConfig = {
-  id: string;
-  name: string;
-  host: string;
-  port: number;
-  username: string;
-  auth: Auth;
-};
-
-type AppConfig = {
-  version: number;
-  retention_days: number;
-  idle_timeout_seconds: number;
-  connect_timeout_seconds: number;
-  keepalive_seconds: number;
-  recording_limit_mib: number;
-  quit_daemon_on_app_exit: boolean;
-  launch_at_login: boolean;
-  targets: TargetConfig[];
-};
-
-type ResponseData =
-  | { kind: "sessions"; data: Session[] }
-  | { kind: "session"; data: Session }
-  | {
-      kind: "events";
-      data: {
-        command?: SessionCommand | null;
-        commands?: SessionCommand[];
-        events: TerminalEvent[];
-        next_sequence: number;
-        has_more: boolean;
-        progress?: {
-          seconds_since_last_output: number | null;
-          timed_out: boolean;
-          waited_seconds: number;
-        };
-      };
-    };
 
 function App() {
   return <Dashboard />;
 }
 
 function Dashboard() {
-  const [view, setView] = useState<"sessions" | "configuration">("sessions");
+  const [view, setView] = useState<"sessions" | "cli" | "configuration">("sessions");
   const [sessions, setSessions] = useState<Session[]>([]);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [error, setError] = useState("");
   const [connectionError, setConnectionError] = useState("");
   const [busy, setBusy] = useState(false);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [cliTabs, setCliTabs] = useState<CliTab[]>([]);
+  const [cliSelectedTargetId, setCliSelectedTargetId] = useState<string | null>(null);
+  const [cliActiveTabId, setCliActiveTabId] = useState<string | null>(null);
+  // CLI shells recorded by the daemon only become tabs once, on the first
+  // session list after launch; later polls just keep the list fresh.
+  const seededCliSessions = useRef(false);
 
   const loadSessions = async () => {
     try {
@@ -145,6 +64,27 @@ function Dashboard() {
         setSelectedSessionId((current) => current && value.data.some((item) => item.id === current)
           ? current
           : value.data[0]?.id ?? null);
+        if (!seededCliSessions.current) {
+          seededCliSessions.current = true;
+          const live = value.data
+            .filter((item) => item.client_name === "AI SSH CLI" && item.status === "pty_open")
+            .sort((left, right) => (left.created_at < right.created_at ? -1 : 1));
+          if (live.length) {
+            const counts = new Map<string, number>();
+            const reattached = live.map((item) => {
+              const index = (counts.get(item.target_id) ?? 0) + 1;
+              counts.set(item.target_id, index);
+              return {
+                id: item.id,
+                targetId: item.target_id,
+                label: index === 1 ? item.target_name : `${item.target_name} ${index}`,
+              };
+            });
+            setCliTabs(reattached);
+            setCliActiveTabId(reattached[0].id);
+            setCliSelectedTargetId((current) => current ?? reattached[0].targetId);
+          }
+        }
         setConnectionError("");
       }
     } catch (cause) {
@@ -156,6 +96,7 @@ function Dashboard() {
     try {
       const value = await invoke<AppConfig>("config_get");
       setConfig(value);
+      setCliSelectedTargetId((current) => current ?? value.targets[0]?.id ?? null);
       if (value.targets.length === 0) setView("configuration");
     } catch (cause) {
       setError(String(cause));
@@ -178,6 +119,71 @@ function Dashboard() {
     };
   }, []);
 
+  // A tab whose server was removed from the configuration has nothing left to
+  // attach to, so it disappears with the target.
+  useEffect(() => {
+    if (!config) return;
+    setCliTabs((current) => {
+      const valid = current.filter((tab) => config.targets.some((item) => item.id === tab.targetId));
+      return valid.length === current.length ? current : valid;
+    });
+  }, [config]);
+
+  useEffect(() => {
+    setCliActiveTabId((current) => (current && cliTabs.some((tab) => tab.id === current) ? current : null));
+  }, [cliTabs]);
+
+  const selectCliTarget = (targetId: string) => {
+    setCliSelectedTargetId(targetId);
+    setCliActiveTabId((current) => {
+      const siblings = cliTabs.filter((tab) => tab.targetId === targetId);
+      return siblings.some((tab) => tab.id === current) ? current : siblings[0]?.id ?? null;
+    });
+  };
+
+  const openCliSession = async (target: TargetConfig) => {
+    setBusy(true);
+    try {
+      const value = await invoke<ResponseData>("session_create", {
+        targetId: target.id,
+        purpose: "Interactive shell",
+      });
+      if (value.kind !== "session") throw new Error("unexpected daemon response");
+      const index = cliTabs.filter((tab) => tab.targetId === target.id).length + 1;
+      const tab: CliTab = {
+        id: value.data.id,
+        targetId: target.id,
+        label: index === 1 ? target.name : `${target.name} ${index}`,
+      };
+      setCliTabs((current) => [...current, tab]);
+      setCliSelectedTargetId(target.id);
+      setCliActiveTabId(tab.id);
+      setError("");
+      await loadSessions();
+    } catch (cause) {
+      setError(String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const closeCliTab = (tab: CliTab) => {
+    const remaining = cliTabs.filter((item) => item.id !== tab.id);
+    setCliTabs(remaining);
+    if (cliActiveTabId === tab.id) {
+      const sibling = remaining.find((item) => item.targetId === tab.targetId);
+      setCliActiveTabId(sibling?.id ?? null);
+    }
+    void (async () => {
+      try {
+        await invoke("session_close", { sessionId: tab.id });
+      } catch {
+        // Best effort: the remote shell also dies once the connection drops.
+      }
+      await loadSessions();
+    })();
+  };
+
   const testTarget = async (targetId: string) => {
     setBusy(true);
     try {
@@ -198,6 +204,9 @@ function Dashboard() {
           <button className={view === "sessions" ? "active" : ""} onClick={() => setView("sessions")}>
             <History size={16} /> Sessions
           </button>
+          <button className={view === "cli" ? "active" : ""} onClick={() => setView("cli")}>
+            <TerminalSquare size={16} /> CLI
+          </button>
           <button
             className={view === "configuration" ? "active" : ""}
             onClick={() => setView("configuration")}
@@ -215,6 +224,25 @@ function Dashboard() {
           onSelect={setSelectedSessionId}
           onRefresh={loadSessions}
         />
+      ) : view === "cli" ? (
+        config ? (
+          <CliView
+            targets={config.targets}
+            sessions={sessions}
+            tabs={cliTabs}
+            selectedTargetId={cliSelectedTargetId}
+            activeTabId={cliActiveTabId}
+            busy={busy}
+            onSelectTarget={selectCliTarget}
+            onSelectTab={setCliActiveTabId}
+            onOpenSession={(target) => void openCliSession(target)}
+            onCloseTab={closeCliTab}
+            onRefresh={loadSessions}
+            onError={setError}
+          />
+        ) : (
+          <div className="loading">Loading configuration...</div>
+        )
       ) : config ? (
         <ConfigEditor
           initial={config}
@@ -637,19 +665,7 @@ function SessionDetail({ id }: { id: string }) {
 
   useEffect(() => {
     if (!host.current) return;
-    const term = new Terminal({
-      disableStdin: true,
-      convertEol: false,
-      cursorBlink: false,
-      fontFamily: "SFMono-Regular, Menlo, monospace",
-      fontSize: 13,
-      theme: {
-        background: "#111416", foreground: "#e7ebed", cursor: "#111416",
-        red: "#ff6b5f", green: "#80c995", yellow: "#e5c07b", blue: "#75a7ff",
-        magenta: "#c792ea", cyan: "#64d8cb", white: "#e7ebed",
-      },
-      scrollback: 10000,
-    });
+    const term = createTerminal({ disableStdin: true, cursorBlink: false });
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host.current);
