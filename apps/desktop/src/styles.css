@@ -482,6 +482,40 @@ header {
 .modal p { margin: 0 0 18px; color: #414b50; font-size: 12px; line-height: 1.5; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
+/* The proxy window is far narrower than the main window's 720px floor. */
+body.proxy-body { min-width: 0; background: #fff; }
+.proxy-window { padding: 20px 22px; display: flex; flex-direction: column; gap: 14px; }
+.proxy-window h2 { margin: 0; font-size: 16px; letter-spacing: 0; }
+.proxy-hint { margin: -6px 0 0; color: #778187; font-size: 11px; }
+.proxy-row { display: flex; align-items: center; gap: 10px; }
+.proxy-row .segmented { margin-bottom: 0; flex: 0 0 auto; }
+.proxy-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 0 9px;
+  border: 1px solid #cfd5d8;
+  border-radius: 5px;
+  background: #fff;
+  color: #202529;
+  outline: none;
+}
+.proxy-input:focus { border-color: #3478d4; box-shadow: 0 0 0 2px #dce9fb; }
+.proxy-input::placeholder { color: #9aa4a9; }
+.proxy-error {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  background: #fff0ef;
+  color: #a9342e;
+  border: 1px solid #efc4c0;
+  border-radius: 5px;
+  font-size: 11px;
+}
+.proxy-error span { min-width: 0; }
+.proxy-actions { display: flex; justify-content: flex-end; }
+
 @media (max-width: 900px) {
   header, .config-view { padding-left: 16px; padding-right: 16px; }
   .sessions-workspace { grid-template-columns: 300px minmax(0, 1fr); }

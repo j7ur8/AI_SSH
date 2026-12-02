@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Local AI SSH observer and interactive CLI windows",
-  "windows": ["main"],
+  "description": "Local AI SSH observer, interactive CLI and update proxy windows",
+  "windows": ["main", "proxy"],
   "permissions": ["core:default"]
 }

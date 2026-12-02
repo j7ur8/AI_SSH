@@ -29,6 +29,7 @@ use tauri::{
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
+mod proxy;
 mod updates;
 
 struct AppState {
@@ -304,6 +305,32 @@ fn open_config(state: tauri::State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 fn open_keys(state: tauri::State<'_, AppState>) -> Result<(), String> {
     open_in_file_manager(&state.paths.keys)
+}
+
+#[tauri::command]
+fn update_proxy_get(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<proxy::UpdateProxy>, String> {
+    proxy::load(&state.paths).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_proxy_set(
+    state: tauri::State<'_, AppState>,
+    proxy: Option<proxy::UpdateProxy>,
+) -> Result<(), String> {
+    proxy::save(&state.paths, proxy.as_ref()).map_err(|e| e.to_string())
+}
+
+/// Closes the proxy window once the setting is saved. The webview cannot close
+/// itself: the capability grants window commands to `main` only, so the close
+/// goes through here instead of widening that grant.
+#[tauri::command]
+fn close_proxy_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(PROXY_WINDOW) {
+        window.close().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 async fn daemon_ready(paths: &Paths) -> bool {
@@ -615,6 +642,46 @@ fn show_session_in_main(app: &tauri::AppHandle, session_id: &str) -> AnyResult<(
     Ok(())
 }
 
+/// The webview window label of the update proxy setting.
+const PROXY_WINDOW: &str = "proxy";
+
+/// Opens the update proxy setting, centered on the desktop. The window loads
+/// the same bundle as the main window and picks its content from the query
+/// string, so there is no second frontend entry to build.
+fn show_proxy_window(app: &tauri::AppHandle) -> AnyResult<()> {
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Regular)?;
+
+    if let Some(window) = app.get_webview_window(PROXY_WINDOW) {
+        window.unminimize()?;
+        window.show()?;
+        window.set_focus()?;
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        app,
+        PROXY_WINDOW,
+        WebviewUrl::App("index.html?window=proxy".into()),
+    )
+    .title("Update Proxy")
+    .inner_size(560.0, 220.0)
+    .resizable(false)
+    .center()
+    .build()?;
+    Ok(())
+}
+
+/// Whether a closing window should return the app to a menu bar only one.
+///
+/// The app keeps the `Regular` policy while any of its windows is on screen,
+/// because that policy is what gives a window its application menu bar. It
+/// returns to `Accessory` only once the last window is hidden, otherwise the
+/// Dock keeps an icon with nothing behind it.
+#[cfg(target_os = "macos")]
+fn leave_regular_policy(main_visible: bool, proxy_visible: bool) -> bool {
+    !(main_visible || proxy_visible)
+}
+
 /// A tray entry that can carry a glyph beside its label.
 ///
 /// macOS draws a native icon next to the item. The Windows tray menu is text
@@ -639,6 +706,7 @@ fn action_glyph(id: &str) -> Option<NativeIcon> {
     Some(match id {
         "history" => NativeIcon::Home,
         "check-updates" => NativeIcon::Refresh,
+        "proxies" => NativeIcon::Network,
         "quit" => NativeIcon::StopProgress,
         _ => return None,
     })
@@ -701,10 +769,12 @@ fn tray_action_menu(app: &tauri::AppHandle) -> AnyResult<Menu<tauri::Wry>> {
     let show = tray_entry(app, "history", "Open AI SSH", None, None)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let check_updates = tray_entry(app, "check-updates", "Check for Updates…", None, None)?;
+    let proxies = tray_entry(app, "proxies", "Proxies…", None, None)?;
     let quit = tray_entry(app, "quit", "Quit AI SSH", Some(QUIT_ACCELERATOR), None)?;
     menu.append(&show)?;
     menu.append(&separator)?;
     menu.append(&check_updates)?;
+    menu.append(&proxies)?;
     menu.append(&quit)?;
     Ok(menu)
 }
@@ -725,6 +795,8 @@ fn initialize_ui(app: &tauri::AppHandle, paths: &Paths, created_config: bool) ->
             let _ = show_main_window(app);
         } else if id == "check-updates" {
             updates::spawn_manual_check(app.clone());
+        } else if id == "proxies" {
+            let _ = show_proxy_window(app);
         } else if id == "quit" {
             app.exit(0)
         }
@@ -886,10 +958,18 @@ fn main() {
                 api.prevent_close();
                 let _ = window.hide();
                 #[cfg(target_os = "macos")]
-                if window.label() == "main" {
-                    let _ = window
-                        .app_handle()
-                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                if matches!(window.label(), "main" | PROXY_WINDOW) {
+                    let app = window.app_handle();
+                    let visible = |label: &str| {
+                        app.get_webview_window(label)
+                            .is_some_and(|window| window.is_visible().unwrap_or(true))
+                    };
+                    // Whichever window closes last must not leave a Dock icon
+                    // behind with nothing to show for it, and a window that is
+                    // still open must not lose its menu bar either.
+                    if leave_regular_policy(visible("main"), visible(PROXY_WINDOW)) {
+                        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    }
                 }
             }
         })
@@ -959,7 +1039,10 @@ fn main() {
             retention_days,
             set_retention_days,
             open_config,
-            open_keys
+            open_keys,
+            update_proxy_get,
+            update_proxy_set,
+            close_proxy_window
         ])
         .build(tauri::generate_context!())
         .expect("error while building AI SSH");
@@ -1148,5 +1231,16 @@ mod tests {
             "the sweep must only touch the helper it names"
         );
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The main window and the proxy window share one activation policy, so
+    /// the app only goes back to the menu bar once both are hidden.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_menu_bar_policy_returns_only_when_every_window_is_hidden() {
+        assert!(!leave_regular_policy(true, true));
+        assert!(!leave_regular_policy(true, false));
+        assert!(!leave_regular_policy(false, true));
+        assert!(leave_regular_policy(false, false));
     }
 }

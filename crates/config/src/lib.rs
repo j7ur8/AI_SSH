@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-mod permissions;
+/// Owner-only file permissions, expressed as mode bits on Unix and a DACL on
+/// Windows. Public so the desktop app can protect its own credential-bearing
+/// files (such as the update proxy setting) the same way `config.toml` is.
+pub mod permissions;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {

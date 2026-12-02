@@ -21,6 +21,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { CliView } from "./cli";
+import { ProxyWindow } from "./proxy";
 import { createTerminal } from "./terminal";
 import type {
   AppConfig,
@@ -37,7 +38,14 @@ import type {
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
 
+// Every window loads this bundle; the query string picks what it shows. The
+// Tauri asset handler strips the query before resolving the file, so the same
+// index.html serves both the main window and the small proxy window.
+const windowKind = new URLSearchParams(window.location.search).get("window");
+if (windowKind === "proxy") document.body.classList.add("proxy-body");
+
 function App() {
+  if (windowKind === "proxy") return <ProxyWindow />;
   return <Dashboard />;
 }
 
