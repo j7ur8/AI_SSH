@@ -1167,7 +1167,8 @@ mod tests {
         assert_eq!(installed_helper_name("aisshd"), "aisshd");
         assert_eq!(installed_helper_name("aissh-mcp"), "aissh-mcp");
     }
-/// The main window and the proxy window share one activation policy, so
+
+    /// The main window and the proxy window share one activation policy, so
     /// the app only goes back to the menu bar once both are hidden.
     #[cfg(target_os = "macos")]
     #[test]
