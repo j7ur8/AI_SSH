@@ -29,6 +29,7 @@ use tauri::{
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
+mod proxy;
 mod updates;
 
 struct AppState {
@@ -36,6 +37,11 @@ struct AppState {
     request_id: AtomicU64,
     exit_in_progress: AtomicBool,
 }
+
+/// The handshake name the desktop CLI view identifies itself with. The daemon
+/// records it on created sessions, so CLI shells stay recognisable in the
+/// session list and can be re-attached after an app restart.
+const CLIENT_NAME_CLI: &str = "AI SSH CLI";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonPromptAction {
@@ -60,6 +66,12 @@ fn dispatch_daemon_prompt(approved: bool, start: impl FnOnce(), exit: impl FnOnc
 
 impl AppState {
     async fn call(&self, request: Request) -> Result<ResponseData, String> {
+        self.call_as("AI SSH Menubar", request).await
+    }
+
+    /// Calls the daemon over a fresh connection, presenting `client_name` in
+    /// the handshake so the daemon can attribute sessions this call creates.
+    async fn call_as(&self, client_name: &str, request: Request) -> Result<ResponseData, String> {
         let mut stream = Stream::connect(&self.paths.endpoint())
             .await
             .map_err(|e| format!("aisshd unavailable: {e}"))?;
@@ -70,7 +82,7 @@ impl AppState {
                 request_id: handshake,
                 request: Request::Handshake {
                     protocol_version: PROTOCOL_VERSION,
-                    client_name: "AI SSH Menubar".into(),
+                    client_name: client_name.into(),
                 },
             },
         )
@@ -105,6 +117,27 @@ async fn targets(state: tauri::State<'_, AppState>) -> Result<ResponseData, Stri
     state.call(Request::TargetsList).await
 }
 #[tauri::command]
+async fn session_create(
+    state: tauri::State<'_, AppState>,
+    target_id: String,
+    purpose: String,
+) -> Result<ResponseData, String> {
+    // The CLI handshake name is what marks the session as re-attachable later.
+    state
+        .call_as(
+            CLIENT_NAME_CLI,
+            Request::SessionCreate { target_id, purpose },
+        )
+        .await
+}
+#[tauri::command]
+async fn session_close(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+) -> Result<ResponseData, String> {
+    state.call(Request::SessionClose { session_id }).await
+}
+#[tauri::command]
 async fn test_target(
     state: tauri::State<'_, AppState>,
     target_id: String,
@@ -137,14 +170,56 @@ async fn session_events(
     session_id: String,
     after_sequence: u64,
     max_bytes: usize,
+    wait_seconds: Option<u64>,
 ) -> Result<ResponseData, String> {
     state
         .call(Request::ShellRead {
             session_id,
             after_sequence,
             max_bytes,
-            // The observer polls on a timer; it never blocks the daemon.
-            wait_seconds: 0,
+            // The observer polls on a timer and never blocks the daemon; the
+            // interactive CLI view long-polls so keystroke echo stays tight.
+            wait_seconds: wait_seconds.unwrap_or(0),
+        })
+        .await
+}
+#[tauri::command]
+async fn shell_open(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    cols: u32,
+    rows: u32,
+    term: String,
+) -> Result<ResponseData, String> {
+    state
+        .call(Request::ShellOpen {
+            session_id,
+            cols,
+            rows,
+            term,
+        })
+        .await
+}
+#[tauri::command]
+async fn shell_write(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    data: Vec<u8>,
+) -> Result<ResponseData, String> {
+    state.call(Request::ShellWrite { session_id, data }).await
+}
+#[tauri::command]
+async fn shell_resize(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    cols: u32,
+    rows: u32,
+) -> Result<ResponseData, String> {
+    state
+        .call(Request::ShellResize {
+            session_id,
+            cols,
+            rows,
         })
         .await
 }
@@ -230,6 +305,32 @@ fn open_config(state: tauri::State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 fn open_keys(state: tauri::State<'_, AppState>) -> Result<(), String> {
     open_in_file_manager(&state.paths.keys)
+}
+
+#[tauri::command]
+fn update_proxy_get(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<proxy::UpdateProxy>, String> {
+    proxy::load(&state.paths).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_proxy_set(
+    state: tauri::State<'_, AppState>,
+    proxy: Option<proxy::UpdateProxy>,
+) -> Result<(), String> {
+    proxy::save(&state.paths, proxy.as_ref()).map_err(|e| e.to_string())
+}
+
+/// Closes the proxy window once the setting is saved. The webview cannot close
+/// itself: the capability grants window commands to `main` only, so the close
+/// goes through here instead of widening that grant.
+#[tauri::command]
+fn close_proxy_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(PROXY_WINDOW) {
+        window.close().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 async fn daemon_ready(paths: &Paths) -> bool {
@@ -517,6 +618,46 @@ fn show_session_in_main(app: &tauri::AppHandle, session_id: &str) -> AnyResult<(
     Ok(())
 }
 
+/// The webview window label of the update proxy setting.
+const PROXY_WINDOW: &str = "proxy";
+
+/// Opens the update proxy setting, centered on the desktop. The window loads
+/// the same bundle as the main window and picks its content from the query
+/// string, so there is no second frontend entry to build.
+fn show_proxy_window(app: &tauri::AppHandle) -> AnyResult<()> {
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Regular)?;
+
+    if let Some(window) = app.get_webview_window(PROXY_WINDOW) {
+        window.unminimize()?;
+        window.show()?;
+        window.set_focus()?;
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        app,
+        PROXY_WINDOW,
+        WebviewUrl::App("index.html?window=proxy".into()),
+    )
+    .title("Update Proxy")
+    .inner_size(560.0, 220.0)
+    .resizable(false)
+    .center()
+    .build()?;
+    Ok(())
+}
+
+/// Whether a closing window should return the app to a menu bar only one.
+///
+/// The app keeps the `Regular` policy while any of its windows is on screen,
+/// because that policy is what gives a window its application menu bar. It
+/// returns to `Accessory` only once the last window is hidden, otherwise the
+/// Dock keeps an icon with nothing behind it.
+#[cfg(target_os = "macos")]
+fn leave_regular_policy(main_visible: bool, proxy_visible: bool) -> bool {
+    !(main_visible || proxy_visible)
+}
+
 /// A tray entry that can carry a glyph beside its label.
 ///
 /// macOS draws a native icon next to the item. The Windows tray menu is text
@@ -541,6 +682,7 @@ fn action_glyph(id: &str) -> Option<NativeIcon> {
     Some(match id {
         "history" => NativeIcon::Home,
         "check-updates" => NativeIcon::Refresh,
+        "proxies" => NativeIcon::Network,
         "quit" => NativeIcon::StopProgress,
         _ => return None,
     })
@@ -603,10 +745,12 @@ fn tray_action_menu(app: &tauri::AppHandle) -> AnyResult<Menu<tauri::Wry>> {
     let show = tray_entry(app, "history", "Open AI SSH", None, None)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let check_updates = tray_entry(app, "check-updates", "Check for Updates…", None, None)?;
+    let proxies = tray_entry(app, "proxies", "Proxies…", None, None)?;
     let quit = tray_entry(app, "quit", "Quit AI SSH", Some(QUIT_ACCELERATOR), None)?;
     menu.append(&show)?;
     menu.append(&separator)?;
     menu.append(&check_updates)?;
+    menu.append(&proxies)?;
     menu.append(&quit)?;
     Ok(menu)
 }
@@ -627,6 +771,8 @@ fn initialize_ui(app: &tauri::AppHandle, paths: &Paths, created_config: bool) ->
             let _ = show_main_window(app);
         } else if id == "check-updates" {
             updates::spawn_manual_check(app.clone());
+        } else if id == "proxies" {
+            let _ = show_proxy_window(app);
         } else if id == "quit" {
             app.exit(0)
         }
@@ -793,10 +939,18 @@ fn main() {
                 api.prevent_close();
                 let _ = window.hide();
                 #[cfg(target_os = "macos")]
-                if window.label() == "main" {
-                    let _ = window
-                        .app_handle()
-                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                if matches!(window.label(), "main" | PROXY_WINDOW) {
+                    let app = window.app_handle();
+                    let visible = |label: &str| {
+                        app.get_webview_window(label)
+                            .is_some_and(|window| window.is_visible().unwrap_or(true))
+                    };
+                    // Whichever window closes last must not leave a Dock icon
+                    // behind with nothing to show for it, and a window that is
+                    // still open must not lose its menu bar either.
+                    if leave_regular_policy(visible("main"), visible(PROXY_WINDOW)) {
+                        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    }
                 }
             }
         })
@@ -861,13 +1015,21 @@ fn main() {
             sessions,
             session_status,
             session_events,
+            session_create,
+            session_close,
+            shell_open,
+            shell_write,
+            shell_resize,
             reload_config,
             config_get,
             config_save,
             retention_days,
             set_retention_days,
             open_config,
-            open_keys
+            open_keys,
+            update_proxy_get,
+            update_proxy_set,
+            close_proxy_window
         ])
         .build(tauri::generate_context!())
         .expect("error while building AI SSH");
@@ -1004,5 +1166,15 @@ mod tests {
     fn helpers_are_installed_without_an_extension() {
         assert_eq!(installed_helper_name("aisshd"), "aisshd");
         assert_eq!(installed_helper_name("aissh-mcp"), "aissh-mcp");
+    }
+/// The main window and the proxy window share one activation policy, so
+    /// the app only goes back to the menu bar once both are hidden.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_menu_bar_policy_returns_only_when_every_window_is_hidden() {
+        assert!(!leave_regular_policy(true, true));
+        assert!(!leave_regular_policy(true, false));
+        assert!(!leave_regular_policy(false, true));
+        assert!(leave_regular_policy(false, false));
     }
 }

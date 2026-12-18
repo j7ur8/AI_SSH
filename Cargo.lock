@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "ai-ssh-desktop"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "aissh-config",
  "aissh-ipc",
@@ -65,6 +65,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "minisign-verify",
+ "reqwest",
  "serde",
  "serde_json",
  "tauri",
@@ -72,12 +73,14 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-dialog",
  "tauri-plugin-updater",
+ "thiserror 2.0.20",
  "tokio",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
 name = "aissh-config"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "dirs 6.0.0",
  "serde",
@@ -89,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "aissh-ipc"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "tokio",
@@ -98,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "aissh-mcp"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "aissh-config",
  "aissh-ipc",
@@ -114,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "aissh-protocol"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "rmp-serde",
@@ -127,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "aissh-session"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "aissh-config",
  "aissh-protocol",
@@ -144,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "aissh-ssh"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "aissh-config",
  "anyhow",
@@ -157,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "aissh-storage"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "aissh-protocol",
  "chrono",
@@ -169,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "aisshd"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "aissh-config",
  "aissh-ipc",

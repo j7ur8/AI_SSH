@@ -211,9 +211,9 @@ mod tests {
     async fn takes_over_an_endpoint_left_by_a_dead_daemon() {
         let endpoint = endpoint("stale");
         {
-            // A crashed daemon never reaches its cleanup path: dropping the
-            // listener leaves the socket file on disk.
-            let _listener = Listener::bind(&endpoint).await.unwrap();
+            // A daemon that dies never reaches its cleanup, so dropping the
+            // listener without one is what leaves the socket file behind.
+            Listener::bind(&endpoint).await.unwrap();
         }
         assert!(endpoint.exists());
 

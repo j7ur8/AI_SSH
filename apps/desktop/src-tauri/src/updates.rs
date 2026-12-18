@@ -11,10 +11,12 @@
 //! than being one version behind.
 
 use std::time::Duration;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::oneshot;
+
+use crate::proxy;
 
 /// Delay before the automatic check, so a cold start is not competing with a
 /// network request and the menu bar appears immediately.
@@ -59,7 +61,7 @@ fn should_report(origin: Origin) -> bool {
 }
 
 async fn check(app: AppHandle, origin: Origin) {
-    let updater = match app.updater() {
+    let updater = match build_updater(&app) {
         Ok(updater) => updater,
         Err(error) => {
             report(&app, origin, format!("无法初始化更新检查：{error}"), true);
@@ -77,6 +79,22 @@ async fn check(app: AppHandle, origin: Origin) {
         ),
         Err(error) => report(&app, origin, format!("检查更新失败：{error}"), true),
     }
+}
+
+/// The updater as the user configured it: through the saved proxy, or with
+/// every proxy disabled when none is saved.
+///
+/// `no_proxy` is set explicitly in the second case rather than left at the
+/// plugin default, which follows the system proxy and the environment. An
+/// empty setting therefore always means a direct connection. A broken setting
+/// is reported as-is, so the user sees which address was rejected.
+fn build_updater(app: &AppHandle) -> anyhow::Result<tauri_plugin_updater::Updater> {
+    let builder = app.updater_builder();
+    let builder = match proxy::load(&app.state::<crate::AppState>().paths)? {
+        Some(proxy) => builder.proxy(proxy.to_url()?),
+        None => builder.no_proxy(),
+    };
+    Ok(builder.build()?)
 }
 
 /// Asks before downloading anything.
