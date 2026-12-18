@@ -43,8 +43,8 @@ mod windows {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetLengthSid, GetSecurityDescriptorDacl,
@@ -151,15 +151,19 @@ mod windows {
     pub fn check(path: &Path, _mode: u32) -> Result<(), String> {
         let dacl = dacl_sddl(path).map_err(|error| error.to_string())?;
         let owner = current_user_sid();
-        let allowed = [owner.as_str(), LOCAL_SYSTEM, ADMINISTRATORS, CREATOR_OWNER];
+        let allowed: Vec<String> = [owner.as_str(), LOCAL_SYSTEM, ADMINISTRATORS, CREATOR_OWNER]
+            .iter()
+            .map(|sid| canonical_sid(sid))
+            .collect();
 
         for ace in ace_fields(&dacl) {
             let kind = ace.first().copied().unwrap_or_default();
             match kind {
                 "A" => {
-                    let granted = ace.get(5).copied().unwrap_or_default();
+                    let raw = ace.get(5).copied().unwrap_or_default();
+                    let granted = canonical_sid(raw);
                     if !allowed.contains(&granted) {
-                        return Err(format!("{granted} is granted access"));
+                        return Err(format!("{raw} is granted access"));
                     }
                 }
                 // An object ACE grants access to the same SIDs but keeps them
@@ -170,6 +174,27 @@ mod windows {
             }
         }
         Ok(())
+    }
+
+    /// Expands an SDDL SID token (`LA`, `WD`, `S-1-5-...`) to its full string
+    /// form, so an abbreviated ACE SID compares equal to the token SID.
+    ///
+    /// `dacl_sddl` preserves the abbreviations Windows printed, notably `LA`
+    /// for the built-in Administrator account, while a token SID is always
+    /// written in full. Tokens that cannot be resolved are returned unchanged.
+    fn canonical_sid(sid: &str) -> String {
+        let wide = to_wide(OsStr::new(sid));
+        let mut raw: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut raw) } == 0 {
+            return sid.to_owned();
+        }
+        let raw = LocalBlock(raw);
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(raw.0, &mut text) } == 0 {
+            return sid.to_owned();
+        }
+        let text = LocalBlock(text.cast());
+        wide_to_string(text.0.cast::<u16>())
     }
 
     /// The DACL of `path` rendered as SDDL, for example
@@ -323,6 +348,28 @@ mod windows {
         }
         let text = LocalBlock(text.cast());
         wide_to_string(text.0.cast::<u16>())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Windows prints well-known accounts in their SDDL abbreviation, while a
+        /// token's SID is always full; `check` has to compare them in one form.
+        #[test]
+        fn canonical_sid_expands_sddl_abbreviations() {
+            assert_eq!(canonical_sid("BA"), "S-1-5-32-544");
+            assert_eq!(canonical_sid("SY"), "S-1-5-18");
+            assert_eq!(canonical_sid("CO"), "S-1-3-0");
+            assert_eq!(canonical_sid("WD"), "S-1-1-0");
+            assert!(canonical_sid("LA").ends_with("-500"));
+        }
+
+        #[test]
+        fn canonical_sid_keeps_a_token_it_cannot_resolve() {
+            assert_eq!(canonical_sid("not-a-sid"), "not-a-sid");
+            assert_eq!(canonical_sid("S-1-5-32-544"), "S-1-5-32-544");
+        }
     }
 }
 

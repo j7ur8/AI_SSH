@@ -124,8 +124,10 @@ jobs:
           git add Cargo.toml Cargo.lock apps/desktop/package.json apps/desktop/src-tauri/tauri.conf.json
           git commit -m "release: ${tag}"
           git tag -a "${tag}" -m "AI SSH ${tag}"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
-          git push origin "${tag}"
+          # One push so a rejected ref cannot leave the branch and tag out of
+          # step: GitHub can fail to write the pack and leave the branch
+          # updated but the tag missing (missing necessary objects).
+          git push --atomic origin "HEAD:${GITHUB_REF_NAME}" "refs/tags/${tag}"
 
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "tagged=true" >> "$GITHUB_OUTPUT"
