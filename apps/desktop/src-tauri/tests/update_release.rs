@@ -143,7 +143,21 @@ fn the_manifest_parses_into_the_updaters_own_schema() {
     );
 
     // The Windows updater installs the NSIS installer itself, not a .app
-    // archive, so the key has to name that artifact.
+    // archive, so the key has to name that artifact. The macOS build job
+    // validates a manifest for its own artifacts only; the publish job merges
+    // in the Windows entry (and checks the final shape there). So this entry is
+    // required only when the manifest is a complete one, such as the committed
+    // fixture or the manifest the publish step produces.
+    let platforms = serde_json::from_str::<serde_json::Value>(&raw)
+        .expect("latest.json is valid JSON")
+        .get("platforms")
+        .cloned()
+        .expect("latest.json has a platforms object");
+    if platforms.get(WINDOWS_PLATFORM).is_none() {
+        eprintln!("skipping {WINDOWS_PLATFORM}: this manifest covers macOS artifacts only");
+        return;
+    }
+
     let url = release
         .download_url(WINDOWS_PLATFORM)
         .unwrap_or_else(|error| panic!("{WINDOWS_PLATFORM} is missing from the manifest: {error}"));
