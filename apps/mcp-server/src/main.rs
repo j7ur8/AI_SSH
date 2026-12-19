@@ -121,8 +121,29 @@ enum CallError {
     Transport(anyhow::Error),
 }
 
+const USAGE: &str = "Usage: aissh-mcp [--help] [--version]\n\nRuns the AI SSH MCP stdio adapter.\n";
+
+/// Returns informational text when an argument asks for help or the version,
+/// so probing the binary does not wait for JSON-RPC input on stdin.
+fn informational_output(args: impl Iterator<Item = String>) -> Option<String> {
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Some(USAGE.to_owned()),
+            "-V" | "--version" => {
+                return Some(format!("aissh-mcp {}", env!("CARGO_PKG_VERSION")));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Some(output) = informational_output(std::env::args().skip(1)) {
+        println!("{output}");
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1792,5 +1813,15 @@ mod tests {
         if let Some(decoders) = TEXT_DECODERS.get() {
             decoders.lock().unwrap().remove(key);
         }
+    }
+
+    #[test]
+    fn help_and_version_answer_without_reading_stdin() {
+        let help = informational_output(["--help".into()].into_iter()).unwrap();
+        assert!(help.contains("Usage: aissh-mcp"));
+        let version = informational_output(["--version".into()].into_iter()).unwrap();
+        assert!(version.starts_with("aissh-mcp "));
+        assert!(informational_output(std::iter::empty()).is_none());
+        assert!(informational_output(["other".into()].into_iter()).is_none());
     }
 }

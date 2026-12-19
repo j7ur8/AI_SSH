@@ -46,8 +46,29 @@ fn hide_own_console() {
 #[cfg(not(windows))]
 fn hide_own_console() {}
 
+const USAGE: &str = "Usage: aisshd [--help] [--version]\n\nRuns the AI SSH local daemon.\n";
+
+/// Returns informational text when an argument asks for help or the version,
+/// so probing the binary does not start a daemon that then runs forever.
+fn informational_output(args: impl Iterator<Item = String>) -> Option<String> {
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Some(USAGE.to_owned()),
+            "-V" | "--version" => {
+                return Some(format!("aisshd {}", env!("CARGO_PKG_VERSION")));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Some(output) = informational_output(std::env::args().skip(1)) {
+        println!("{output}");
+        return Ok(());
+    }
     hide_own_console();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -351,5 +372,20 @@ async fn serve_client(
             let _ = shutdown.send(true);
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::informational_output;
+
+    #[test]
+    fn help_and_version_answer_without_starting_the_daemon() {
+        let help = informational_output(["--help".into()].into_iter()).unwrap();
+        assert!(help.contains("Usage: aisshd"));
+        let version = informational_output(["--version".into()].into_iter()).unwrap();
+        assert!(version.starts_with("aisshd "));
+        assert!(informational_output(std::iter::empty()).is_none());
+        assert!(informational_output(["other".into()].into_iter()).is_none());
     }
 }

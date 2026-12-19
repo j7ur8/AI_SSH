@@ -193,7 +193,10 @@ jobs:
 
       - name: Smoke the static binaries
         run: |
-          ./target/x86_64-unknown-linux-musl/release/aisshd --help >/dev/null 2>&1 || true
+          timeout 30 ./target/x86_64-unknown-linux-musl/release/aisshd --help >/dev/null
+          timeout 30 ./target/x86_64-unknown-linux-musl/release/aisshd --version >/dev/null
+          timeout 30 ./target/x86_64-unknown-linux-musl/release/aissh-mcp --help >/dev/null
+          timeout 30 ./target/x86_64-unknown-linux-musl/release/aissh-mcp --version >/dev/null
           file target/x86_64-unknown-linux-musl/release/aisshd \
                target/x86_64-unknown-linux-musl/release/aissh-mcp | grep -q 'statically linked'
 
