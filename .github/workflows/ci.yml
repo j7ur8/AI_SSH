@@ -193,12 +193,20 @@ jobs:
 
       - name: Smoke the static binaries
         run: |
-          timeout 30 ./target/x86_64-unknown-linux-musl/release/aisshd --help >/dev/null
-          timeout 30 ./target/x86_64-unknown-linux-musl/release/aisshd --version >/dev/null
-          timeout 30 ./target/x86_64-unknown-linux-musl/release/aissh-mcp --help >/dev/null
-          timeout 30 ./target/x86_64-unknown-linux-musl/release/aissh-mcp --version >/dev/null
-          file target/x86_64-unknown-linux-musl/release/aisshd \
-               target/x86_64-unknown-linux-musl/release/aissh-mcp | grep -q 'statically linked'
+          set -eu
+          for helper in aisshd aissh-mcp; do
+            binary="target/x86_64-unknown-linux-musl/release/${helper}"
+            timeout 30 "${binary}" --help >/dev/null
+            timeout 30 "${binary}" --version >/dev/null
+            file "${binary}"
+            # Current Rust musl builds are static PIE, which `file` reports as
+            # "static-pie linked". What makes the binary self-contained is that
+            # it asks no dynamic loader for anything, so it has no INTERP.
+            if readelf -l "${binary}" | grep -q 'INTERP'; then
+              echo "${helper} carries a dynamic loader" >&2
+              exit 1
+            fi
+          done
 
       - uses: actions/upload-artifact@v4
         with:
