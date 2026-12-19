@@ -4,7 +4,7 @@ AI SSH is a local SSH session service. AI clients use the `aissh-mcp` stdio serv
 
 ## Security model
 
-- Host-key verification is deliberately disabled. The accepted SHA256 fingerprint is recorded and displayed.
+- Host-key verification is deliberately disabled. The accepted SHA256 fingerprint is recorded in the session history.
 - Passwords and private-key passphrases are plaintext in `~/.aissh/config.toml`; recordings are plaintext SQLite data.
 - `config.toml` and private keys must be readable only by their owner. Unix states that as mode `0600` and checks it; Windows states it as a DACL that grants access to nobody but that account, `SYSTEM` and `Administrators`, and reads the DACL back to check it. Directories are `0700`, or carry the same inheritable DACL so everything created inside inherits it. Keys outside `~/.aissh/keys` are rejected.
 - Login passwords are never returned through MCP and are never injected into `sudo` or other prompts.
@@ -46,9 +46,11 @@ On Windows the bundle is an installer under `target\debug\bundle\nsis\`, and the
 
 A local build produces the app but not the signed update archive. That is deliberate: enabling `createUpdaterArtifacts` in `tauri.conf.json` makes every `tauri build` require the private signing key, which only the release workflow holds. The release enables it with a `--config` override instead.
 
-After the app is running, click the AI SSH icon in the macOS menu bar — or the notification area on Windows — and choose **Open AI SSH**. Quitting the configuration window does not stop the app; use **Quit AI SSH** to exit it.
+After the app is running, click the AI SSH icon in the macOS menu bar — or the notification area on Windows — and choose **Open AI SSH**. The window's close button hides it to the notification area and does not stop the app; use **Quit AI SSH** to exit it.
 
 Targets and credentials can be edited in the app's **Configuration** tab. Private keys must be placed in `~/.aissh/keys` with mode `0600`, or on Windows with an ACL only your account can read. Copying a key into that directory is enough there, because the directory carries an inheritable owner-only DACL.
+
+**Save and test** writes the configuration first, then opens a short session against the selected target and reports the result in the banner. **Reload** re-reads `config.toml`, so a target added by another instance or by hand becomes visible; Save refuses to overwrite a file that changed on disk since the view loaded it, rather than silently dropping those changes.
 
 The legacy `scripts/install-local.sh` command installs `aisshd` as a login LaunchAgent on macOS. `scripts/install-local.ps1` is its Windows counterpart and adds a logon entry under the current user. Neither is required for normal desktop development: the app starts its bundled helper automatically. The Windows installer places both helpers at the app's install directory; the macOS app installs them into `~/.aissh/bin`.
 

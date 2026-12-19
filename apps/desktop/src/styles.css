@@ -99,6 +99,14 @@ header {
   font-size: 12px;
   white-space: pre-wrap;
 }
+.notice-banner {
+  padding: 10px 28px;
+  background: #edf7ee;
+  color: #256b2f;
+  border-bottom: 1px solid #c3e3c7;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
 .loading { padding: 60px 28px; color: #7a858a; font-size: 13px; }
 
 .page-sessions {
@@ -108,7 +116,8 @@ header {
   overflow: hidden;
 }
 .page-sessions > header,
-.page-sessions > .error-banner { flex: 0 0 auto; }
+.page-sessions > .error-banner,
+.page-sessions > .notice-banner { flex: 0 0 auto; }
 .sessions-workspace {
   flex: 1 1 auto;
   min-height: 0;
@@ -188,7 +197,8 @@ header {
   overflow: hidden;
 }
 .page-configuration > header,
-.page-configuration > .error-banner { flex: 0 0 auto; }
+.page-configuration > .error-banner,
+.page-configuration > .notice-banner { flex: 0 0 auto; }
 .config-view {
   flex: 1 1 auto;
   min-height: 0;

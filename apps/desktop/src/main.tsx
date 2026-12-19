@@ -54,6 +54,7 @@ function Dashboard() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [connectionError, setConnectionError] = useState("");
   const [busy, setBusy] = useState(false);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
@@ -105,11 +106,19 @@ function Dashboard() {
       const value = await invoke<AppConfig>("config_get");
       setConfig(value);
       setCliSelectedTargetId((current) => current ?? value.targets[0]?.id ?? null);
+      setNotice("");
       if (value.targets.length === 0) setView("configuration");
     } catch (cause) {
       setError(String(cause));
     }
   };
+
+  // The editor keeps a draft, so it must load the file afresh when the view is
+  // opened; otherwise a target added by another instance or by hand is invisible
+  // and Save would write the stale list back over it.
+  useEffect(() => {
+    if (view === "configuration") void loadConfig();
+  }, [view]);
 
   useEffect(() => {
     void loadSessions();
@@ -195,10 +204,13 @@ function Dashboard() {
   const testTarget = async (targetId: string) => {
     setBusy(true);
     try {
-      await invoke("test_target", { targetId });
+      const result = await invoke<ResponseData>("test_target", { targetId });
       setError("");
+      const name = result.kind === "session" ? result.data.target_name : targetId;
+      setNotice(`Connection to ${name} succeeded.`);
       await loadSessions();
     } catch (cause) {
+      setNotice("");
       setError(String(cause));
     } finally {
       setBusy(false);
@@ -224,6 +236,7 @@ function Dashboard() {
         </nav>
       </Header>
       {(error || connectionError) && <div className="error-banner">{error || connectionError}</div>}
+      {notice && <div className="notice-banner">{notice}</div>}
       {view === "sessions" ? (
         <SessionsView
           sessions={sessions}
@@ -258,8 +271,13 @@ function Dashboard() {
           onSaved={(saved) => {
             setConfig(saved);
             setError("");
+            setNotice("");
           }}
-          onError={setError}
+          onError={(message) => {
+            setError(message);
+            setNotice("");
+          }}
+          onReload={loadConfig}
           onTest={testTarget}
         />
       ) : (
@@ -334,22 +352,36 @@ function ConfigEditor({
   busy,
   onSaved,
   onError,
+  onReload,
   onTest,
 }: {
   initial: AppConfig;
   busy: boolean;
   onSaved: (config: AppConfig) => void;
   onError: (message: string) => void;
+  onReload: () => Promise<void>;
   onTest: (targetId: string) => Promise<void>;
 }) {
   const [draft, setDraft] = useState<AppConfig>(() => structuredClone(initial));
   const [selected, setSelected] = useState(initial.targets[0]?.id ?? "");
   const [saving, setSaving] = useState(false);
   const [showSecret, setShowSecret] = useState(false);
+  // IDs reserved by an Add click that React has not rendered yet. Without this,
+  // a double click computes the same target-N twice and Save then rejects the
+  // duplicate.
+  const reservedIds = useRef(new Set<string>());
+  const selfSaved = useRef<AppConfig | null>(null);
   const targetIndex = draft.targets.findIndex((target) => target.id === selected);
   const target = targetIndex >= 0 ? draft.targets[targetIndex] : null;
 
   useEffect(() => {
+    // A save produced this config; resetting the draft would also reset the
+    // selection and can make a follow-up test target the wrong row.
+    if (selfSaved.current === initial) {
+      selfSaved.current = null;
+      return;
+    }
+    reservedIds.current.clear();
     setDraft(structuredClone(initial));
     setSelected((current) => initial.targets.some((target) => target.id === current)
       ? current
@@ -374,12 +406,22 @@ function ConfigEditor({
     updateTarget({ auth: { ...target.auth, ...patch } as Auth });
   };
 
+  const nextTargetId = (targets: TargetConfig[]) => {
+    let suffix = targets.length + 1;
+    const taken = (id: string) =>
+      targets.some((target) => target.id === id) || reservedIds.current.has(id);
+    while (taken(`target-${suffix}`)) suffix += 1;
+    const id = `target-${suffix}`;
+    reservedIds.current.add(id);
+    return id;
+  };
+
   const addTarget = () => {
-    let suffix = draft.targets.length + 1;
-    while (draft.targets.some((target) => target.id === `target-${suffix}`)) suffix += 1;
+    const id = nextTargetId(draft.targets);
+    const label = id.startsWith("target-") ? id.slice("target-".length) : id;
     const next: TargetConfig = {
-      id: `target-${suffix}`,
-      name: `Target ${suffix}`,
+      id,
+      name: `Target ${label}`,
       host: "",
       port: 22,
       username: "",
@@ -395,15 +437,54 @@ function ConfigEditor({
     if (selected === id) setSelected(remaining[0]?.id ?? "");
   };
 
-  const save = async (): Promise<boolean> => {
+  const normalizedDraft = (): { config: AppConfig } | { error: string } => {
+    const ids = new Set<string>();
+    const targets = draft.targets.map((item) => ({
+      ...item,
+      id: item.id.trim(),
+      name: item.name.trim(),
+      host: item.host.trim(),
+      username: item.username.trim(),
+    }));
+    for (const item of targets) {
+      if (!item.id || !item.name || !item.host || !item.username || item.port < 1 || item.port > 65535) {
+        return {
+          error: `Target ${item.name || item.id || "(unnamed)"} needs a non-empty ID, name, host, username, and a port from 1 to 65535.`,
+        };
+      }
+      if (ids.has(item.id)) {
+        return { error: `Target ID ${item.id} is used more than once; target IDs must be unique.` };
+      }
+      ids.add(item.id);
+    }
+    return { config: { ...draft, targets } };
+  };
+
+  const save = async (): Promise<AppConfig | null> => {
     setSaving(true);
     try {
-      await invoke("config_save", { config: draft });
-      onSaved(structuredClone(draft));
-      return true;
+      const candidate = normalizedDraft();
+      if ("error" in candidate) {
+        onError(candidate.error);
+        return null;
+      }
+      // Another instance or an editor may have changed the file since this view
+      // loaded it. Writing the draft then would silently drop those changes.
+      const latest = await invoke<AppConfig>("config_get");
+      if (JSON.stringify(latest) !== JSON.stringify(initial)) {
+        onError("config.toml changed on disk since it was loaded. Use Reload from disk before saving.");
+        return null;
+      }
+      await invoke("config_save", { config: candidate.config });
+      selfSaved.current = candidate.config;
+      setDraft(candidate.config);
+      const selectedId = target?.id.trim();
+      if (selectedId) setSelected(selectedId);
+      onSaved(candidate.config);
+      return candidate.config;
     } catch (cause) {
       onError(String(cause));
-      return false;
+      return null;
     } finally {
       setSaving(false);
     }
@@ -417,6 +498,18 @@ function ConfigEditor({
           <span>{draft.targets.length} targets</span>
         </div>
         <div className="toolbar-actions">
+          <button
+            className="secondary"
+            onClick={async () => {
+              if (JSON.stringify(draft) !== JSON.stringify(initial) &&
+                  !window.confirm("Discard unsaved changes and reload config.toml?")) {
+                return;
+              }
+              await onReload();
+            }}
+          >
+            <RefreshCw size={16} /> Reload
+          </button>
           <button className="secondary" onClick={() => invoke("open_config")}>
             <FolderOpen size={16} /> Config directory
           </button>
@@ -525,7 +618,17 @@ function ConfigEditor({
                 <button
                   className="secondary"
                   disabled={busy || saving}
-                  onClick={async () => { if (await save()) await onTest(target.id); }}
+                  onClick={async () => {
+                    if (!target) return;
+                    const targetId = target.id.trim();
+                    const saved = await save();
+                    if (!saved) return;
+                    // Test the row from the config that was actually written, not
+                    // the render this click started from.
+                    const savedTarget = saved.targets.find((item) => item.id === targetId)
+                      ?? saved.targets[targetIndex];
+                    if (savedTarget) await onTest(savedTarget.id);
+                  }}
                 >
                   <Activity size={16} /> {busy ? "Testing" : "Save and test"}
                 </button>
@@ -738,7 +841,13 @@ function SessionDetail({ id }: { id: string }) {
         <div><span className="label">AI client</span><span>{session?.client_name || "-"}</span></div>
         <div><span className="label">Exit</span><span>{session?.last_exit_code == null ? "Pending" : session.last_exit_code}</span></div>
       </section>
-      <div className="warning"><ShieldAlert size={16} /><span>{session?.recording_truncated ? "Recording limit reached; live output continues" : "Host verification is disabled"}</span><code>{session?.host_fingerprint || "Fingerprint pending"}</code></div>
+      {session?.recording_truncated && (
+        <div className="warning">
+          <ShieldAlert size={16} />
+          <span>Recording limit reached; live output continues</span>
+          <code>{session.host_fingerprint || "Fingerprint pending"}</code>
+        </div>
+      )}
       {error && <div className="error-banner">{error}</div>}
       <section className="terminal-shell">
         <div className="terminal-bar"><span><TerminalSquare size={16} />Read-only terminal</span><code>{session?.current_command || "No foreground command"}</code></div>

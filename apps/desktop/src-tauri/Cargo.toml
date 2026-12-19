@@ -34,3 +34,9 @@ path = "src/main.rs"
 [dev-dependencies]
 base64.workspace = true
 minisign-verify = "0.2.5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+] }

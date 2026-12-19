@@ -149,11 +149,13 @@ async fn test_target(
         })
         .await?;
     if let ResponseData::Session(info) = &created {
-        state
+        // Closing is cleanup; a failure here would otherwise report a successful
+        // connection test as a failure.
+        let _ = state
             .call(Request::SessionClose {
                 session_id: info.id.clone(),
             })
-            .await?;
+            .await;
     }
     Ok(created)
 }
@@ -938,6 +940,19 @@ fn main() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                // `hide` only flips Tauri's cached visibility flag. A window
+                // made visible outside Tauri — by a diagnostic tool, for
+                // example — can therefore stay on screen, so force the native
+                // state as well and make the close button always hide it.
+                #[cfg(windows)]
+                if let Ok(hwnd) = window.hwnd() {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                            hwnd.0 as _,
+                            windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                        );
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 if matches!(window.label(), "main" | PROXY_WINDOW) {
                     let app = window.app_handle();
