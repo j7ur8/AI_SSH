@@ -351,6 +351,38 @@ header {
 }
 .page-cli > header,
 .page-cli > .error-banner { flex: 0 0 auto; }
+
+.page-mcp {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.page-mcp > header,
+.page-mcp > .error-banner,
+.page-mcp > .notice-banner { flex: 0 0 auto; }
+.mcp-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 24px 28px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: auto;
+}
+.mcp-hint { margin: 0; color: #30383c; font-size: 13px; }
+.mcp-json {
+  margin: 0;
+  padding: 14px 16px;
+  background: #fff;
+  border: 1px solid #d9dddf;
+  border-radius: 8px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.5;
+  user-select: text;
+}
+.mcp-error { color: #b3261e; font-size: 13px; }
 .cli-workspace {
   flex: 1 1 auto;
   min-height: 0;

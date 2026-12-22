@@ -309,6 +309,29 @@ fn open_keys(state: tauri::State<'_, AppState>) -> Result<(), String> {
     open_in_file_manager(&state.paths.keys)
 }
 
+/// The absolute path of the installed MCP adapter, the one an MCP client is
+/// configured with. Windows resolves it beside the app executable like the
+/// startup check does; macOS and Linux install it into the configuration's
+/// `bin` directory.
+#[tauri::command]
+fn mcp_helper_path(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let _ = &state;
+        bundled_helper(&app, "aissh-mcp").map(|path| path.display().to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Ok(state
+            .paths
+            .bin
+            .join(installed_helper_name("aissh-mcp"))
+            .display()
+            .to_string())
+    }
+}
+
 #[tauri::command]
 fn update_proxy_get(
     state: tauri::State<'_, AppState>,
@@ -1042,6 +1065,7 @@ fn main() {
             set_retention_days,
             open_config,
             open_keys,
+            mcp_helper_path,
             update_proxy_get,
             update_proxy_set,
             close_proxy_window

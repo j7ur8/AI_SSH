@@ -12,6 +12,7 @@ import {
   FolderOpen,
   History,
   KeyRound,
+  Plug,
   Plus,
   RefreshCw,
   Save,
@@ -21,6 +22,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { CliView } from "./cli";
+import { McpView } from "./mcp";
 import { ProxyWindow } from "./proxy";
 import { createTerminal } from "./terminal";
 import type {
@@ -50,7 +52,7 @@ function App() {
 }
 
 function Dashboard() {
-  const [view, setView] = useState<"sessions" | "cli" | "configuration">("sessions");
+  const [view, setView] = useState<"sessions" | "cli" | "configuration" | "mcp">("sessions");
   const [sessions, setSessions] = useState<Session[]>([]);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [error, setError] = useState("");
@@ -233,6 +235,9 @@ function Dashboard() {
           >
             <Settings size={16} /> Configuration
           </button>
+          <button className={view === "mcp" ? "active" : ""} onClick={() => setView("mcp")}>
+            <Plug size={16} /> MCP
+          </button>
         </nav>
       </Header>
       {(error || connectionError) && <div className="error-banner">{error || connectionError}</div>}
@@ -264,6 +269,8 @@ function Dashboard() {
         ) : (
           <div className="loading">Loading configuration...</div>
         )
+      ) : view === "mcp" ? (
+        <McpView />
       ) : config ? (
         <ConfigEditor
           initial={config}
