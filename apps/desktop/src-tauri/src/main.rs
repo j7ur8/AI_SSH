@@ -314,7 +314,10 @@ fn open_keys(state: tauri::State<'_, AppState>) -> Result<(), String> {
 /// startup check does; macOS and Linux install it into the configuration's
 /// `bin` directory.
 #[tauri::command]
-fn mcp_helper_path(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<String, String> {
+fn mcp_helper_path(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
     #[cfg(windows)]
     {
         let _ = &state;
