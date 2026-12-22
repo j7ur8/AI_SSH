@@ -321,7 +321,13 @@ fn mcp_helper_path(
     #[cfg(windows)]
     {
         let _ = &state;
-        bundled_helper(&app, "aissh-mcp").map(|path| path.display().to_string())
+        // The installer places the adapter beside the executable, which is
+        // where the resource directory resolves to on Windows.
+        let directory = app.path().resource_dir().map_err(|e| e.to_string())?;
+        Ok(directory
+            .join(installed_helper_name("aissh-mcp"))
+            .display()
+            .to_string())
     }
     #[cfg(not(windows))]
     {
