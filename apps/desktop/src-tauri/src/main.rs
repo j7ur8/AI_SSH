@@ -25,12 +25,14 @@ use tauri::menu::{IconMenuItem, NativeIcon};
 use tauri::{
     Emitter, Manager, WebviewUrl, WebviewWindowBuilder,
     menu::{Menu, PredefinedMenuItem},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tracing::{error, info, warn};
 
+#[cfg(any(not(windows), test))]
+mod double_click;
 mod proxy;
 mod updates;
 
@@ -906,14 +908,65 @@ fn tray_action_menu(app: &tauri::AppHandle) -> AnyResult<Menu<tauri::Wry>> {
     Ok(menu)
 }
 
+/// Shows the tray menu as a drop-down from the point that was right-clicked.
+///
+/// tray-icon shows the menu itself with its bottom edge on the cursor, so it
+/// opens upward from the click. That is turned off and the menu is popped up
+/// here with its top-left corner on the click instead. Windows keeps the menu
+/// on screen, so it still opens upward where the click is too close to the
+/// bottom of the screen.
+#[cfg(windows)]
+fn popup_tray_menu(
+    app: &tauri::AppHandle,
+    menu: &Menu<tauri::Wry>,
+    position: tauri::PhysicalPosition<f64>,
+) -> AnyResult<()> {
+    let window = app
+        .get_webview_window("main")
+        .context("the main window is missing")?
+        .as_ref()
+        .window();
+    // The tray reports the click in screen pixels; `popup_at` measures from
+    // the client area of the window it is shown for.
+    let origin = window.inner_position()?;
+    let click = tauri::PhysicalPosition::new(
+        position.x.round() - f64::from(origin.x),
+        position.y.round() - f64::from(origin.y),
+    );
+    tracing::debug!(?click, ?origin, "showing the tray menu");
+    let hwnd = window.hwnd();
+    tauri::menu::ContextMenu::popup_at(menu, window, click)?;
+    // The menu was shown in the name of the main window. tray-icon posts this
+    // message after its own popup so the window can take the foreground again
+    // later; muda does not, so it is posted here.
+    if let Ok(hwnd) = hwnd {
+        let posted = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd.0 as _,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL,
+                0,
+                0,
+            )
+        };
+        if posted == 0 {
+            warn!("cannot post WM_NULL after the tray menu");
+        }
+    }
+    Ok(())
+}
+
 fn initialize_ui(app: &tauri::AppHandle, paths: &Paths, created_config: bool) -> AnyResult<()> {
     let menu = tray_action_menu(app)?;
     let mut tray = TrayIconBuilder::with_id("aissh-tray")
         .tooltip("AI SSH - host verification disabled")
+        // A single left click does nothing; a double click opens the window.
+        .show_menu_on_left_click(false)
         .menu(&menu);
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
     }
+    #[cfg(windows)]
+    let popup_menu = menu.clone();
     tray.on_menu_event(|app, event| {
         let id = event.id().as_ref();
         if let Some(session_id) = id.strip_prefix("session:") {
@@ -928,7 +981,52 @@ fn initialize_ui(app: &tauri::AppHandle, paths: &Paths, created_config: bool) ->
             app.exit(0)
         }
     })
+    .on_tray_icon_event(move |tray, event| match event {
+        // Windows reports the second click of a double click itself.
+        TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } => {
+            let _ = show_main_window(tray.app_handle());
+        }
+        // macOS reports the two clicks separately. A click of another button
+        // in between ends the pair.
+        #[cfg(not(windows))]
+        TrayIconEvent::Click {
+            button,
+            button_state,
+            ..
+        } => {
+            if button != MouseButton::Left {
+                double_click::other_click();
+            } else if button_state == MouseButtonState::Up && double_click::left_click() {
+                let _ = show_main_window(tray.app_handle());
+            }
+        }
+        #[cfg(windows)]
+        TrayIconEvent::Click {
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+            position,
+            ..
+        } => {
+            if let Err(error) = popup_tray_menu(tray.app_handle(), &popup_menu, position) {
+                error!(
+                    error = %aissh_logging::redact_text(&error.to_string()),
+                    "cannot show the tray menu"
+                );
+            }
+        }
+        _ => {}
+    })
     .build(app)?;
+    // tray-icon would pop the menu up itself on right click, with its bottom
+    // edge on the cursor so that it opens upward. It is shown from the click
+    // handler instead.
+    #[cfg(windows)]
+    app.tray_by_id("aissh-tray")
+        .context("the tray icon is missing")?
+        .with_inner_tray_icon(|inner| inner.set_show_menu_on_right_click(false))?;
 
     let handle = app.clone();
     let live_menu = menu.clone();

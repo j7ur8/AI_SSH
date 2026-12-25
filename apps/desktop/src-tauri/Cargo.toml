@@ -17,6 +17,8 @@ aissh-protocol = { path = "../../../crates/protocol" }
 chrono.workspace = true
 serde.workspace = true
 tracing.workspace = true
+# The tray menu popup reaches into tray-icon through `with_inner_tray_icon`,
+# which a minor Tauri upgrade may change. Check it when the lock file moves.
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2.5"
 tauri-plugin-dialog = "2.7"
