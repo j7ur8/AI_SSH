@@ -43,6 +43,7 @@ pub struct Paths {
     pub data: PathBuf,
     pub run: PathBuf,
     pub bin: PathBuf,
+    pub logs: PathBuf,
     pub socket: PathBuf,
     pub database: PathBuf,
 }
@@ -68,6 +69,7 @@ impl Paths {
             config: root.join("config.toml"),
             keys: root.join("keys"),
             bin: root.join("bin"),
+            logs: root.join("logs"),
             socket: run.join("aisshd.sock"),
             database: data.join("aissh.db"),
             root,
@@ -77,7 +79,9 @@ impl Paths {
     }
 
     pub fn ensure(&self) -> Result<(), ConfigError> {
-        for path in [&self.root, &self.keys, &self.data, &self.run, &self.bin] {
+        for path in [
+            &self.root, &self.keys, &self.data, &self.run, &self.bin, &self.logs,
+        ] {
             fs::create_dir_all(path)?;
             permissions::restrict(path, 0o700)?;
         }

@@ -6,6 +6,7 @@
 //! re-serialized copy of the structured payload.
 
 use aissh_config::{Config, Paths};
+use aissh_logging::LOG_RETENTION_DAYS;
 use aissh_protocol::{
     CommandInfo, CommandStatus, ErrorPayload, FileContentInfo, FileOutcome, FileStatInfo,
     MAX_WAIT_SECONDS, Request, RequestFrame, Response, ResponseData, TerminalEvent,
@@ -121,6 +122,15 @@ enum CallError {
     Transport(anyhow::Error),
 }
 
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Daemon(payload) => write!(f, "{payload}"),
+            CallError::Transport(error) => write!(f, "{error}"),
+        }
+    }
+}
+
 const USAGE: &str = "Usage: aissh-mcp [--help] [--version]\n\nRuns the AI SSH MCP stdio adapter.\n";
 
 /// Returns informational text when an argument asks for help or the version,
@@ -144,10 +154,15 @@ async fn main() -> Result<()> {
         println!("{output}");
         return Ok(());
     }
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let _logging_guard = aissh_logging::init_mcp(LOG_RETENTION_DAYS);
+    if let Err(error) = run().await {
+        tracing::error!(%error, "aissh-mcp terminated with error");
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn run() -> Result<()> {
     let paths = Paths::discover()?;
     let mut client_name = String::from("MCP client");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -156,6 +171,7 @@ async fn main() -> Result<()> {
         let message: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(error) => {
+                tracing::warn!(%error, "invalid JSON-RPC line");
                 write_json(
                     &mut stdout,
                     &rpc_error(Value::Null, -32700, error.to_string()),
@@ -198,17 +214,34 @@ async fn main() -> Result<()> {
                     Ok((shaping, request)) => {
                         match daemon_call(&paths, &client_name, request).await {
                             Ok(data) => tool_result(id, public_json(data, &shaping, &paths), false),
-                            Err(error) => tool_result(id, public_error(error), true),
+                            Err(error) => {
+                                tracing::error!(
+                                    tool = name,
+                                    error = %aissh_logging::redact_text(&error.to_string()),
+                                    "tool call failed"
+                                );
+                                tool_result(id, public_error(error), true)
+                            }
                         }
                     }
-                    Err(error) => tool_result(
-                        id,
-                        json!({"code":"INVALID_ARGUMENT","message":error.to_string(),"retryable":false}),
-                        true,
-                    ),
+                    Err(error) => {
+                        tracing::error!(
+                            tool = name,
+                            error = %error,
+                            "tool arguments rejected"
+                        );
+                        tool_result(
+                            id,
+                            json!({"code":"INVALID_ARGUMENT","message":error.to_string(),"retryable":false}),
+                            true,
+                        )
+                    }
                 }
             }
-            _ => rpc_error(id, -32601, format!("method {method:?} not found")),
+            _ => {
+                tracing::warn!(method, "unknown JSON-RPC method");
+                rpc_error(id, -32601, format!("method {method:?} not found"))
+            }
         };
         write_json(&mut stdout, &response).await?;
     }

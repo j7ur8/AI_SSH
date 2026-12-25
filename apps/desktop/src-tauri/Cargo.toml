@@ -12,9 +12,11 @@ tauri-build = { version = "2", features = [] }
 anyhow.workspace = true
 aissh-config = { path = "../../../crates/config" }
 aissh-ipc = { path = "../../../crates/ipc" }
+aissh-logging = { path = "../../../crates/logging" }
 aissh-protocol = { path = "../../../crates/protocol" }
 chrono.workspace = true
 serde.workspace = true
+tracing.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2.5"
 tauri-plugin-dialog = "2.7"

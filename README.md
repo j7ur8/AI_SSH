@@ -2,6 +2,20 @@
 
 AI SSH is a local SSH session service. AI clients use the `aissh-mcp` stdio server; the MCP process delegates all connection ownership to `aisshd` over a same-user local endpoint — a Unix socket on Unix, a named pipe on Windows. The Tauri desktop app is the primary front end: it observes active and historical sessions and edits targets, and its CLI view opens interactive shells that run on the same daemon sessions. The same helpers also run headless on Linux, macOS and Windows, with `config.toml` as the interface.
 
+## Logs
+
+Every component writes an owner-only daily log file under `~/.aissh/logs/`:
+
+| File | Component |
+| --- | --- |
+| `aissh-aisshd-YYYY-MM-DD.log` | daemon (`apps/daemon`) |
+| `aissh-aissh-mcp-YYYY-MM-DD.log` | MCP adapter (`apps/mcp-server`) |
+| `aissh-desktop-YYYY-MM-DD.log` | desktop native code and React frontend errors |
+
+The default level is `info`, so warnings and errors are always kept. Set `RUST_LOG` to override the filter temporarily (for example `RUST_LOG=debug aisshd`). Files rotate by local day and are pruned after 14 days; logging retention is independent of `retention_days`, which governs session recordings. The directory is created with the same owner-only protection as the rest of `~/.aissh` (mode `0700`/`0600` on Unix, a user-only DACL on Windows). If logging cannot be initialized, the process continues with stderr logging and records one line explaining the fallback, and panics are still reported.
+
+Log records deliberately avoid config contents, private keys, proxy credentials, file contents, shell/PTY output, and full command text. Error entries carry the stable error code (`ErrorPayload.code`), retryability, operation name, and request/session identifiers instead. Structured context keys that look like credentials are redacted, and free-form error text is scrubbed for common patterns such as `password=...`, `Bearer ...`, and URL userinfo; because this is pattern-based, unusual formats embedded in third-party error text cannot be guaranteed to be caught. Frontend reports pass through `log_frontend_error`, which caps every field before writing.
+
 ## Security model
 
 - Host-key verification is deliberately disabled. The accepted SHA256 fingerprint is recorded in the session history.
@@ -151,6 +165,7 @@ Long-running non-interactive work can use `ssh_exec_background`. It returns the 
 - `crates/ssh`: `russh` authentication, exec and PTY channels, SFTP subsystem, and the staged/verified transfer engine
 - `crates/session`: concurrency, timeout, cancellation, and idle state
 - `crates/storage`: SQLite WAL history, retention, and recording caps
+- `crates/logging`: shared daily file logging, retention, redaction, and panic hook
 
 ## Icons
 

@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 aissh-config = { path = "../../crates/config" }
 aissh-ipc = { path = "../../crates/ipc" }
+aissh-logging = { path = "../../crates/logging" }
 aissh-protocol = { path = "../../crates/protocol" }
 aissh-session = { path = "../../crates/session" }
 aissh-storage = { path = "../../crates/storage" }

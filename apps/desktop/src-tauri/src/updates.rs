@@ -15,6 +15,7 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::oneshot;
+use tracing::{error, info};
 
 use crate::proxy;
 
@@ -151,8 +152,25 @@ async fn install(app: AppHandle, update: Update, version: String) {
 
 /// Writes the outcome to the log, and to a dialog only when the user asked.
 fn report(app: &AppHandle, origin: Origin, message: String, failed: bool) {
+    if failed {
+        error!(
+            origin = match origin {
+                Origin::Startup => "startup",
+                Origin::Manual => "manual",
+            },
+            error = %aissh_logging::redact_text(&message),
+            "update check or install failed"
+        );
+    } else {
+        info!(
+            origin = match origin {
+                Origin::Startup => "startup",
+                Origin::Manual => "manual",
+            },
+            "{message}"
+        );
+    }
     if !should_report(origin) {
-        eprintln!("ai-ssh update check: {message}");
         return;
     }
     app.dialog()

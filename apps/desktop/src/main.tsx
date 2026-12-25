@@ -22,6 +22,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { CliView } from "./cli";
+import { installGlobalErrorHandlers, logError, logResolved } from "./logging";
 import { McpView } from "./mcp";
 import { ProxyWindow } from "./proxy";
 import { createTerminal } from "./terminal";
@@ -46,6 +47,35 @@ import "./styles.css";
 const windowKind = new URLSearchParams(window.location.search).get("window");
 if (windowKind === "proxy") document.body.classList.add("proxy-body");
 
+class ErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    logError("ErrorBoundary.render", error, { componentStack: info.componentStack });
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <main className="page">
+        <div className="error-banner" role="alert">
+          UI error: {this.state.error.message || this.state.error.name}
+        </div>
+        <button className="primary" onClick={() => window.location.reload()}>
+          Reload window
+        </button>
+      </main>
+    );
+  }
+}
+
 function App() {
   if (windowKind === "proxy") return <ProxyWindow />;
   return <Dashboard />;
@@ -66,6 +96,7 @@ function Dashboard() {
   // CLI shells recorded by the daemon only become tabs once, on the first
   // session list after launch; later polls just keep the list fresh.
   const seededCliSessions = useRef(false);
+  const connectionErrorRef = useRef(false);
 
   const loadSessions = async () => {
     try {
@@ -97,8 +128,14 @@ function Dashboard() {
           }
         }
         setConnectionError("");
+        if (connectionErrorRef.current) {
+          connectionErrorRef.current = false;
+          logResolved("Dashboard.loadSessions", "sessions");
+        }
       }
     } catch (cause) {
+      connectionErrorRef.current = true;
+      logError("Dashboard.loadSessions", cause, { operation: "sessions" });
       setConnectionError(String(cause));
     }
   };
@@ -111,6 +148,7 @@ function Dashboard() {
       setNotice("");
       if (value.targets.length === 0) setView("configuration");
     } catch (cause) {
+      logError("Dashboard.loadConfig", cause, { operation: "config_get" });
       setError(String(cause));
     }
   };
@@ -180,6 +218,7 @@ function Dashboard() {
       setError("");
       await loadSessions();
     } catch (cause) {
+      logError("Dashboard.openCliSession", cause, { operation: "session_create", targetId: target.id });
       setError(String(cause));
     } finally {
       setBusy(false);
@@ -196,8 +235,9 @@ function Dashboard() {
     void (async () => {
       try {
         await invoke("session_close", { sessionId: tab.id });
-      } catch {
+      } catch (cause) {
         // Best effort: the remote shell also dies once the connection drops.
+        logError("Dashboard.closeCliTab", cause, { operation: "session_close" }, "warn");
       }
       await loadSessions();
     })();
@@ -212,6 +252,7 @@ function Dashboard() {
       setNotice(`Connection to ${name} succeeded.`);
       await loadSessions();
     } catch (cause) {
+      logError("Dashboard.testTarget", cause, { operation: "test_target", targetId });
       setNotice("");
       setError(String(cause));
     } finally {
@@ -264,7 +305,10 @@ function Dashboard() {
             onOpenSession={(target) => void openCliSession(target)}
             onCloseTab={closeCliTab}
             onRefresh={loadSessions}
-            onError={setError}
+            onError={(message) => {
+              logError("CliView.onError", message, { operation: "cli" });
+              setError(message);
+            }}
           />
         ) : (
           <div className="loading">Loading configuration...</div>
@@ -281,6 +325,7 @@ function Dashboard() {
             setNotice("");
           }}
           onError={(message) => {
+            logError("ConfigEditor.onError", message, { operation: "configuration" });
             setError(message);
             setNotice("");
           }}
@@ -490,6 +535,7 @@ function ConfigEditor({
       onSaved(candidate.config);
       return candidate.config;
     } catch (cause) {
+      logError("ConfigEditor.save", cause, { operation: "config_save" });
       onError(String(cause));
       return null;
     } finally {
@@ -826,6 +872,7 @@ function SessionDetail({ id }: { id: string }) {
         }
         setError("");
       } catch (cause) {
+        logError("SessionDetail.poll", cause, { operation: "session_events", sessionId: id });
         setError(String(cause));
       }
     };
@@ -872,4 +919,9 @@ function Status({ value }: { value: SessionStatus }) {
   return <span className={`status status-${value}`}><i />{value.replace("_", " ")}</span>;
 }
 
-createRoot(document.getElementById("root")!).render(<App />);
+installGlobalErrorHandlers();
+createRoot(document.getElementById("root")!).render(
+  <ErrorBoundary>
+    <App />
+  </ErrorBoundary>,
+);

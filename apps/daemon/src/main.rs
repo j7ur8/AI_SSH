@@ -1,5 +1,6 @@
 use aissh_config::{Config, Paths};
 use aissh_ipc::{Listener, Stream};
+use aissh_logging::LOG_RETENTION_DAYS;
 use aissh_protocol::{
     ErrorPayload, PROTOCOL_VERSION, Request, RequestFrame, Response, ResponseData, read_frame,
     write_frame,
@@ -70,10 +71,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     hide_own_console();
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
+    let _logging_guard = aissh_logging::init("aisshd", true, LOG_RETENTION_DAYS);
+    if let Err(error) = run().await {
+        error!(%error, "aisshd terminated with error");
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn run() -> Result<()> {
     let paths = Paths::discover()?;
     Config::ensure_exists(&paths)?;
     let config = Config::load(&paths)
@@ -124,6 +130,35 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn request_name(request: &Request) -> &'static str {
+    match request {
+        Request::Handshake { .. } => "handshake",
+        Request::TargetsList => "targets_list",
+        Request::SessionsList { .. } => "sessions_list",
+        Request::SessionCreate { .. } => "session_create",
+        Request::SessionStatus { .. } => "session_status",
+        Request::SessionClose { .. } => "session_close",
+        Request::ExecStart { .. } => "exec_start",
+        Request::ExecBackground { .. } => "exec_background",
+        Request::CommandPoll { .. } => "command_poll",
+        Request::CommandCancel { .. } => "command_cancel",
+        Request::CommandsList { .. } => "commands_list",
+        Request::ShellOpen { .. } => "shell_open",
+        Request::ShellWrite { .. } => "shell_write",
+        Request::ShellRead { .. } => "shell_read",
+        Request::ShellResize { .. } => "shell_resize",
+        Request::ShellClose { .. } => "shell_close",
+        Request::FileStat { .. } => "file_stat",
+        Request::FileRead { .. } => "file_read",
+        Request::FileWrite { .. } => "file_write",
+        Request::FileUpload { .. } => "file_upload",
+        Request::FileDownload { .. } => "file_download",
+        Request::FileMkdir { .. } => "file_mkdir",
+        Request::ReloadConfig => "reload_config",
+        Request::DaemonShutdown => "daemon_shutdown",
+    }
+}
+
 async fn serve_client(
     mut stream: Stream,
     manager: Arc<SessionManager>,
@@ -134,8 +169,13 @@ async fn serve_client(
         let frame: RequestFrame = match read_frame(&mut stream).await {
             Ok(v) => v,
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                warn!(%error, client = %client_name, "cannot read IPC frame");
+                return Err(error.into());
+            }
         };
+        let operation = request_name(&frame.request);
+        let request_id = frame.request_id;
         let mut shutdown_requested = false;
         let result = match frame.request {
             Request::Handshake {
@@ -360,6 +400,17 @@ async fn serve_client(
                 Ok(ResponseData::Ack)
             }
         };
+        if let Err(error) = &result {
+            error!(
+                request_id,
+                operation,
+                client = %client_name,
+                error_code = %error.code,
+                retryable = error.retryable,
+                error_message = %aissh_logging::redact_text(&error.message),
+                "IPC request failed"
+            );
+        }
         write_frame(
             &mut stream,
             &Response {
@@ -378,6 +429,140 @@ async fn serve_client(
 #[cfg(test)]
 mod tests {
     use super::informational_output;
+    use aissh_protocol::{Request, RequestFrame};
+
+    /// Every request name in the log must map to the protocol variant it came
+    /// from, so an error log can be traced back without printing the request
+    /// body (which can contain command text or file bytes).
+    #[test]
+    fn request_names_cover_every_variant_without_leaking_bodies() {
+        let requests = [
+            Request::Handshake {
+                protocol_version: 3,
+                client_name: "test".into(),
+            },
+            Request::TargetsList,
+            Request::SessionsList {
+                include_history: false,
+            },
+            Request::SessionCreate {
+                target_id: "t".into(),
+                purpose: "p".into(),
+            },
+            Request::SessionStatus {
+                session_id: "s".into(),
+            },
+            Request::SessionClose {
+                session_id: "s".into(),
+            },
+            Request::ExecStart {
+                session_id: "s".into(),
+                command: "secret-command".into(),
+                cwd: None,
+                env: Default::default(),
+                timeout_seconds: None,
+            },
+            Request::ExecBackground {
+                session_id: "s".into(),
+                command: "secret-command".into(),
+                cwd: None,
+                env: Default::default(),
+                timeout_seconds: None,
+            },
+            Request::CommandPoll {
+                command_id: "c".into(),
+                after_sequence: 0,
+                max_bytes: 1024,
+                wait_seconds: 0,
+            },
+            Request::CommandCancel {
+                command_id: "c".into(),
+            },
+            Request::CommandsList {
+                session_id: None,
+                include_finished: false,
+                limit: 50,
+            },
+            Request::ShellOpen {
+                session_id: "s".into(),
+                cols: 80,
+                rows: 24,
+                term: "xterm".into(),
+            },
+            Request::ShellWrite {
+                session_id: "s".into(),
+                data: b"payload".to_vec(),
+            },
+            Request::ShellRead {
+                session_id: "s".into(),
+                after_sequence: 0,
+                max_bytes: 1024,
+                wait_seconds: 0,
+            },
+            Request::ShellResize {
+                session_id: "s".into(),
+                cols: 80,
+                rows: 24,
+            },
+            Request::ShellClose {
+                session_id: "s".into(),
+            },
+            Request::FileStat {
+                session_id: "s".into(),
+                remote_path: "/tmp/a".into(),
+                hash: false,
+            },
+            Request::FileRead {
+                session_id: "s".into(),
+                remote_path: "/tmp/a".into(),
+                max_bytes: 1024,
+                sudo: false,
+            },
+            Request::FileWrite {
+                session_id: "s".into(),
+                remote_path: "/tmp/a".into(),
+                data: b"payload".to_vec(),
+                append: false,
+                create_dirs: false,
+                mode: None,
+                sudo: false,
+                if_changed: false,
+            },
+            Request::FileUpload {
+                session_id: "s".into(),
+                local_path: "/tmp/a".into(),
+                remote_path: "/tmp/b".into(),
+                create_dirs: false,
+                mode: None,
+                verify: true,
+            },
+            Request::FileDownload {
+                session_id: "s".into(),
+                remote_path: "/tmp/b".into(),
+                local_path: "/tmp/a".into(),
+                overwrite: false,
+                create_dirs: false,
+                verify: true,
+            },
+            Request::FileMkdir {
+                session_id: "s".into(),
+                remote_path: "/tmp/a".into(),
+                parents: true,
+                mode: None,
+            },
+            Request::ReloadConfig,
+            Request::DaemonShutdown,
+        ];
+        for request in &requests {
+            let name = super::request_name(request);
+            assert!(!name.is_empty());
+            assert!(!name.contains("secret"));
+            assert!(!name.contains("payload"));
+        }
+        // A frame is only referenced here so the unused import stays meaningful
+        // when more request variants are added later.
+        let _ = std::mem::size_of::<RequestFrame>();
+    }
 
     #[test]
     fn help_and_version_answer_without_starting_the_daemon() {

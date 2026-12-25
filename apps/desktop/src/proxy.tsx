@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AlertCircle } from "lucide-react";
+import { logError } from "./logging";
 
 type Scheme = "http" | "https" | "socks5";
 
@@ -71,6 +72,7 @@ export function ProxyWindow() {
         setLoaded(true);
       })
       .catch((cause) => {
+        logError("ProxyWindow.load", cause, { operation: "update_proxy_get" });
         setError(String(cause));
         setLoaded(true);
       });
@@ -88,6 +90,7 @@ export function ProxyWindow() {
       }
       await invoke("close_proxy_window");
     } catch (cause) {
+      logError("ProxyWindow.submit", cause, { operation: "update_proxy_set" });
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setSaving(false);

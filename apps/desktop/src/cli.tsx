@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import type { Terminal } from "@xterm/xterm";
 import { Plus, TerminalSquare, X } from "lucide-react";
 import { createTerminal } from "./terminal";
+import { logError } from "./logging";
 import type { CliTab, ResponseData, Session, SessionStatus, TargetConfig } from "./types";
 
 // Statuses after which a PTY is gone: an intentional shell close ends idle, a
@@ -204,6 +205,7 @@ function CliTerminal({
         if (message.includes("PTY_NOT_OPEN") || message.includes("SESSION_NOT_FOUND")) {
           goTo("ended");
         } else {
+          logError("CliTerminal.forward", message, { operation: "shell_write", sessionId });
           onError(message);
         }
       }
@@ -269,6 +271,7 @@ function CliTerminal({
         goTo("open");
         term.focus();
       } catch (cause) {
+        logError("CliTerminal.attach", cause, { operation: "shell_open", sessionId });
         onError(String(cause));
         goTo("ended");
       }
@@ -315,6 +318,7 @@ function CliTerminal({
             goTo("ended");
             return;
           }
+          logError("CliTerminal.readLoop", message, { operation: "session_events", sessionId });
           onError(message);
           await new Promise((resolve) => window.setTimeout(resolve, 1000));
         }

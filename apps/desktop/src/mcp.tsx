@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { logError } from "./logging";
 
 // The JSON an MCP client is configured with, built around the path of the
 // adapter the app installed on this machine. Read-only: the text is selectable
@@ -18,6 +19,7 @@ export function McpView() {
       },
       (cause) => {
         if (cancelled) return;
+        logError("McpView.load", cause, { operation: "mcp_helper_path" });
         setError(String(cause));
       },
     );

@@ -5,6 +5,7 @@
 
 use aissh_config::{Config, Paths};
 use aissh_ipc::Stream;
+use aissh_logging::LOG_RETENTION_DAYS;
 use aissh_protocol::{
     PROTOCOL_VERSION, Request, RequestFrame, Response, ResponseData, read_frame, write_frame,
 };
@@ -28,9 +29,21 @@ use tauri::{
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tracing::{error, info, warn};
 
 mod proxy;
 mod updates;
+
+/// Logs a failed Tauri command and returns the message the frontend expects.
+fn command_error(command: &'static str, error: impl std::fmt::Display) -> String {
+    let message = error.to_string();
+    error!(
+        command,
+        error = %aissh_logging::redact_text(&message),
+        "tauri command failed"
+    );
+    message
+}
 
 struct AppState {
     paths: Paths,
@@ -110,11 +123,17 @@ async fn sessions(
     state: tauri::State<'_, AppState>,
     include_history: bool,
 ) -> Result<ResponseData, String> {
-    state.call(Request::SessionsList { include_history }).await
+    state
+        .call(Request::SessionsList { include_history })
+        .await
+        .map_err(|error| command_error("sessions", error))
 }
 #[tauri::command]
 async fn targets(state: tauri::State<'_, AppState>) -> Result<ResponseData, String> {
-    state.call(Request::TargetsList).await
+    state
+        .call(Request::TargetsList)
+        .await
+        .map_err(|error| command_error("targets", error))
 }
 #[tauri::command]
 async fn session_create(
@@ -129,13 +148,17 @@ async fn session_create(
             Request::SessionCreate { target_id, purpose },
         )
         .await
+        .map_err(|error| command_error("session_create", error))
 }
 #[tauri::command]
 async fn session_close(
     state: tauri::State<'_, AppState>,
     session_id: String,
 ) -> Result<ResponseData, String> {
-    state.call(Request::SessionClose { session_id }).await
+    state
+        .call(Request::SessionClose { session_id })
+        .await
+        .map_err(|error| command_error("session_close", error))
 }
 #[tauri::command]
 async fn test_target(
@@ -147,7 +170,8 @@ async fn test_target(
             target_id,
             purpose: "Menubar connection test".into(),
         })
-        .await?;
+        .await
+        .map_err(|error| command_error("test_target", error))?;
     if let ResponseData::Session(info) = &created {
         // Closing is cleanup; a failure here would otherwise report a successful
         // connection test as a failure.
@@ -164,7 +188,10 @@ async fn session_status(
     state: tauri::State<'_, AppState>,
     session_id: String,
 ) -> Result<ResponseData, String> {
-    state.call(Request::SessionStatus { session_id }).await
+    state
+        .call(Request::SessionStatus { session_id })
+        .await
+        .map_err(|error| command_error("session_status", error))
 }
 #[tauri::command]
 async fn session_events(
@@ -184,6 +211,7 @@ async fn session_events(
             wait_seconds: wait_seconds.unwrap_or(0),
         })
         .await
+        .map_err(|error| command_error("session_events", error))
 }
 #[tauri::command]
 async fn shell_open(
@@ -201,6 +229,7 @@ async fn shell_open(
             term,
         })
         .await
+        .map_err(|error| command_error("shell_open", error))
 }
 #[tauri::command]
 async fn shell_write(
@@ -208,7 +237,10 @@ async fn shell_write(
     session_id: String,
     data: Vec<u8>,
 ) -> Result<ResponseData, String> {
-    state.call(Request::ShellWrite { session_id, data }).await
+    state
+        .call(Request::ShellWrite { session_id, data })
+        .await
+        .map_err(|error| command_error("shell_write", error))
 }
 #[tauri::command]
 async fn shell_resize(
@@ -224,19 +256,25 @@ async fn shell_resize(
             rows,
         })
         .await
+        .map_err(|error| command_error("shell_resize", error))
 }
 #[tauri::command]
 async fn reload_config(state: tauri::State<'_, AppState>) -> Result<ResponseData, String> {
-    state.call(Request::ReloadConfig).await
+    state
+        .call(Request::ReloadConfig)
+        .await
+        .map_err(|error| command_error("reload_config", error))
 }
 #[tauri::command]
 fn config_get(state: tauri::State<'_, AppState>) -> Result<Config, String> {
-    Config::load(&state.paths).map_err(|e| e.to_string())
+    Config::load(&state.paths).map_err(|error| command_error("config_get", error))
 }
 
 fn set_autostart(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     let autolaunch = app.autolaunch();
-    let is_enabled = autolaunch.is_enabled().map_err(|e| e.to_string())?;
+    let is_enabled = autolaunch
+        .is_enabled()
+        .map_err(|error| command_error("set_autostart", error))?;
     if is_enabled == enabled {
         return Ok(());
     }
@@ -245,7 +283,7 @@ fn set_autostart(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     } else {
         autolaunch.disable()
     }
-    .map_err(|e| e.to_string())
+    .map_err(|error| command_error("set_autostart", error))
 }
 
 #[tauri::command]
@@ -254,22 +292,28 @@ async fn config_save(
     state: tauri::State<'_, AppState>,
     config: Config,
 ) -> Result<ResponseData, String> {
-    let previous = Config::load(&state.paths).map_err(|e| e.to_string())?;
+    let previous =
+        Config::load(&state.paths).map_err(|error| command_error("config_save", error))?;
     config
         .save_atomic(&state.paths)
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| command_error("config_save", error))?;
     if let Err(error) = set_autostart(&app, config.launch_at_login) {
         let _ = previous.save_atomic(&state.paths);
         let _ = set_autostart(&app, previous.launch_at_login);
-        return Err(format!("cannot update launch at login: {error}"));
+        let message = format!("cannot update launch at login: {error}");
+        error!(command = "config_save", error = %message, "tauri command failed");
+        return Err(message);
     }
-    state.call(Request::ReloadConfig).await
+    state
+        .call(Request::ReloadConfig)
+        .await
+        .map_err(|error| command_error("config_save", error))
 }
 #[tauri::command]
 fn retention_days(state: tauri::State<'_, AppState>) -> Result<u32, String> {
     Config::load(&state.paths)
         .map(|v| v.retention_days)
-        .map_err(|e| e.to_string())
+        .map_err(|error| command_error("retention_days", error))
 }
 #[tauri::command]
 async fn set_retention_days(
@@ -277,14 +321,21 @@ async fn set_retention_days(
     days: u32,
 ) -> Result<ResponseData, String> {
     if !(1..=3650).contains(&days) {
-        return Err("retention must be between 1 and 3650 days".into());
+        return Err(command_error(
+            "set_retention_days",
+            "retention must be between 1 and 3650 days",
+        ));
     }
-    let mut config = Config::load(&state.paths).map_err(|e| e.to_string())?;
+    let mut config =
+        Config::load(&state.paths).map_err(|error| command_error("set_retention_days", error))?;
     config.retention_days = days;
     config
         .save_atomic(&state.paths)
-        .map_err(|e| e.to_string())?;
-    state.call(Request::ReloadConfig).await
+        .map_err(|error| command_error("set_retention_days", error))?;
+    state
+        .call(Request::ReloadConfig)
+        .await
+        .map_err(|error| command_error("set_retention_days", error))
 }
 /// Opens a directory in the platform's file manager.
 fn open_in_file_manager(path: &Path) -> Result<(), String> {
@@ -297,16 +348,16 @@ fn open_in_file_manager(path: &Path) -> Result<(), String> {
         .arg(path)
         .spawn()
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|error| command_error("open_directory", error))
 }
 
 #[tauri::command]
 fn open_config(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    open_in_file_manager(&state.paths.root)
+    open_in_file_manager(&state.paths.root).map_err(|error| command_error("open_config", error))
 }
 #[tauri::command]
 fn open_keys(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    open_in_file_manager(&state.paths.keys)
+    open_in_file_manager(&state.paths.keys).map_err(|error| command_error("open_keys", error))
 }
 
 /// The absolute path of the installed MCP adapter, the one an MCP client is
@@ -323,7 +374,10 @@ fn mcp_helper_path(
         let _ = &state;
         // The installer places the adapter beside the executable, which is
         // where the resource directory resolves to on Windows.
-        let directory = app.path().resource_dir().map_err(|e| e.to_string())?;
+        let directory = app
+            .path()
+            .resource_dir()
+            .map_err(|error| command_error("mcp_helper_path", error))?;
         Ok(directory
             .join(installed_helper_name("aissh-mcp"))
             .display()
@@ -345,7 +399,7 @@ fn mcp_helper_path(
 fn update_proxy_get(
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<proxy::UpdateProxy>, String> {
-    proxy::load(&state.paths).map_err(|e| e.to_string())
+    proxy::load(&state.paths).map_err(|error| command_error("update_proxy_get", error))
 }
 
 #[tauri::command]
@@ -353,7 +407,8 @@ fn update_proxy_set(
     state: tauri::State<'_, AppState>,
     proxy: Option<proxy::UpdateProxy>,
 ) -> Result<(), String> {
-    proxy::save(&state.paths, proxy.as_ref()).map_err(|e| e.to_string())
+    proxy::save(&state.paths, proxy.as_ref())
+        .map_err(|error| command_error("update_proxy_set", error))
 }
 
 /// Closes the proxy window once the setting is saved. The webview cannot close
@@ -362,7 +417,9 @@ fn update_proxy_set(
 #[tauri::command]
 fn close_proxy_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(PROXY_WINDOW) {
-        window.close().map_err(|e| e.to_string())?;
+        window
+            .close()
+            .map_err(|error| command_error("close_proxy_window", error))?;
     }
     Ok(())
 }
@@ -618,6 +675,12 @@ fn start_daemon(paths: &Paths, executable: &Path) -> AnyResult<()> {
 }
 
 fn show_startup_error(app: tauri::AppHandle, message: impl Into<String>) {
+    let message = message.into();
+    error!(
+        context = "startup",
+        error = %aissh_logging::redact_text(&message),
+        "startup failed"
+    );
     let exit_handle = app.clone();
     app.dialog()
         .message(message)
@@ -625,6 +688,60 @@ fn show_startup_error(app: tauri::AppHandle, message: impl Into<String>) {
         .kind(MessageDialogKind::Error)
         .buttons(MessageDialogButtons::Ok)
         .show(move |_| exit_handle.exit(1));
+}
+
+/// Records a frontend error through the desktop file logger.
+///
+/// The frontend supplies only text: levels are limited to the three below,
+/// every string is capped at [`MAX_FRONTEND_FIELD_BYTES`], and JSON context is
+/// passed through [`aissh_logging::redact_json`] so credentials never reach
+/// the file even if a caller attaches a config object by mistake.
+#[tauri::command]
+fn log_frontend_error(
+    level: String,
+    source: String,
+    message: String,
+    stack: Option<String>,
+    context: Option<serde_json::Value>,
+) -> Result<(), String> {
+    let level = match level.as_str() {
+        "error" => "error",
+        "warn" => "warn",
+        "info" => "info",
+        _ => "error",
+    };
+    let source = aissh_logging::truncate_field(&source);
+    let message = aissh_logging::truncate_field(&message);
+    let stack = stack.map(|value| aissh_logging::truncate_field(&value));
+    let context = context.map(|value| aissh_logging::redact_json(&value));
+    let context_text = context
+        .as_ref()
+        .and_then(|value| serde_json::to_string(value).ok())
+        .map(|text| aissh_logging::truncate_field(&text));
+    match level {
+        "warn" => warn!(
+            target: "frontend",
+            %source,
+            stack = stack.as_deref().unwrap_or(""),
+            context = context_text.as_deref().unwrap_or(""),
+            "{message}"
+        ),
+        "info" => info!(
+            target: "frontend",
+            %source,
+            stack = stack.as_deref().unwrap_or(""),
+            context = context_text.as_deref().unwrap_or(""),
+            "{message}"
+        ),
+        _ => error!(
+            target: "frontend",
+            %source,
+            stack = stack.as_deref().unwrap_or(""),
+            context = context_text.as_deref().unwrap_or(""),
+            "{message}"
+        ),
+    }
+    Ok(())
 }
 
 fn show_main_window(app: &tauri::AppHandle) -> AnyResult<()> {
@@ -961,6 +1078,9 @@ fn request_daemon_start(
 }
 
 fn main() {
+    // Held for the whole process lifetime so the background log writer stays
+    // alive until the app exits.
+    let _logging_guard = aissh_logging::init("desktop", cfg!(debug_assertions), LOG_RETENTION_DAYS);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -1048,7 +1168,9 @@ fn main() {
                 request_daemon_start(app.handle().clone(), paths, created_config, daemon);
                 return Ok(());
             }
-            initialize_ui(app.handle(), &paths, created_config)?;
+            if let Err(error) = initialize_ui(app.handle(), &paths, created_config) {
+                show_startup_error(app.handle().clone(), format!("无法初始化界面：\n{error}"));
+            }
             Ok(())
         })
         .manage(AppState {
@@ -1077,7 +1199,8 @@ fn main() {
             mcp_helper_path,
             update_proxy_get,
             update_proxy_set,
-            close_proxy_window
+            close_proxy_window,
+            log_frontend_error
         ])
         .build(tauri::generate_context!())
         .expect("error while building AI SSH");
