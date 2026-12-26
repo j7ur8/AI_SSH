@@ -17,9 +17,12 @@ aissh-protocol = { path = "../../../crates/protocol" }
 chrono.workspace = true
 serde.workspace = true
 tracing.workspace = true
-# The tray menu popup reaches into tray-icon through `with_inner_tray_icon`,
-# which a minor Tauri upgrade may change. Check it when the lock file moves.
-tauri = { version = "2", features = ["tray-icon"] }
+# Pinned to the 2.12 line: it brings tao 0.37, which exits on WM_ENDSESSION
+# instead of leaving the event loop destroyed and panicking on the next message
+# (the crash after a Windows sleep / Restart Manager shutdown). The tray menu
+# popup reaches into tray-icon through `with_inner_tray_icon`, which a minor
+# Tauri upgrade may change; check it when the lock file moves.
+tauri = { version = "~2.12.7", features = ["tray-icon"] }
 tauri-plugin-autostart = "2.5"
 tauri-plugin-dialog = "2.7"
 tokio.workspace = true

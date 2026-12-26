@@ -30,7 +30,7 @@ Log records deliberately avoid config contents, private keys, proxy credentials,
 
 ## Development
 
-Prerequisites are current stable Rust (1.85+) and Node.js 20+. On macOS that is Xcode command-line tools and macOS 12+. On Windows it is a C compiler for the crates that build C — either the MSVC toolchain or the GNU one with mingw-w64 — and WebView2, which Windows 10 and 11 already ship.
+Prerequisites are current stable Rust (1.90+) and Node.js 20+. On macOS that is Xcode command-line tools and macOS 12+. On Windows it is a C compiler for the crates that build C — either the MSVC toolchain or the GNU one with mingw-w64 — and WebView2, which Windows 10 and 11 already ship.
 
 MSVC is what the CI and the release use. The GNU toolchain also builds and runs the app, with two differences worth knowing about.
 
