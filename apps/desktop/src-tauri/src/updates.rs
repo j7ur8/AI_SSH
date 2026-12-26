@@ -13,7 +13,7 @@
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::{Error as UpdateError, Update, UpdaterExt};
 use tokio::sync::oneshot;
 use tracing::{error, info};
 
@@ -138,15 +138,60 @@ async fn confirm(app: AppHandle, update: Update) {
 async fn install(app: AppHandle, update: Update, version: String) {
     // The app has no window open at this point, so there is nowhere to draw
     // progress; the confirmation dialog below is the only feedback.
-    match update.download_and_install(|_, _| {}, || {}).await {
+    //
+    // Download and install are separate steps so a failure names the step it
+    // happened in. On Windows `install` launches the NSIS installer and exits
+    // the process itself, so the success arm below only runs on macOS.
+    let bytes = match update.download(|_, _| {}, || {}).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            report_failure(&app, "download", &version, &error);
+            return;
+        }
+    };
+    match update.install(&bytes) {
         // `restart` replaces this process, which is what applies the new bundle.
         Ok(()) => app.restart(),
-        Err(error) => report(
-            &app,
-            Origin::Manual,
-            format!("更新 {version} 安装失败：{error}"),
-            true,
-        ),
+        Err(error) => report_failure(&app, "install", &version, &error),
+    }
+}
+
+/// Logs a failed install step with its phase and a stable classification, and
+/// tells the user without exposing the raw error chain.
+fn report_failure(app: &AppHandle, phase: &'static str, version: &str, error: &UpdateError) {
+    let category = update_error_category(error);
+    let message = format!("更新 {version} 安装失败：{error}");
+    error!(
+        origin = "manual",
+        phase,
+        version,
+        category,
+        error = %aissh_logging::sanitize_error_text(&message),
+        "update check or install failed"
+    );
+    app.dialog()
+        .message(message)
+        .title("检查更新失败")
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::Ok)
+        .show(|_| {});
+}
+
+/// A stable label for an updater error, without the request URL or response
+/// body that a full debug rendering could carry.
+fn update_error_category(error: &UpdateError) -> &'static str {
+    match error {
+        UpdateError::Reqwest(_) => "network",
+        UpdateError::Network(_) => "http_status",
+        UpdateError::Io(_) => "io",
+        UpdateError::Serialization(_) | UpdateError::ReleaseNotFound => "release_manifest",
+        UpdateError::Minisign(_) | UpdateError::Base64(_) | UpdateError::SignatureUtf8(_) => {
+            "signature"
+        }
+        UpdateError::BinaryNotFoundInArchive => "archive",
+        UpdateError::TempDirNotFound | UpdateError::TempDirNotOnSameMountPoint => "temp_dir",
+        UpdateError::Semver(_) | UpdateError::UrlParse(_) => "configuration",
+        _ => "other",
     }
 }
 
@@ -206,6 +251,22 @@ mod tests {
         assert!(
             should_report(Origin::Manual),
             "a check the user asked for has to report what happened"
+        );
+    }
+
+    #[test]
+    fn error_categories_tell_network_failures_from_local_ones() {
+        assert_eq!(
+            update_error_category(&UpdateError::Network("Download request failed".into())),
+            "http_status"
+        );
+        assert_eq!(
+            update_error_category(&UpdateError::ReleaseNotFound),
+            "release_manifest"
+        );
+        assert_eq!(
+            update_error_category(&UpdateError::TempDirNotFound),
+            "temp_dir"
         );
     }
 }

@@ -95,18 +95,32 @@ function send(level: LogLevel, source: string, message: string, stack?: string, 
   });
 }
 
+/** How long the two-second session poll collapses repeated failures.
+ *
+ * A daemon that is starting or briefly unreachable fails the poll on every
+ * tick; keeping the first and one summary every half minute keeps that from
+ * drowning the log, while shorter-lived errors keep the default window.
+ */
+export const POLL_DEDUPE_WINDOW_MS = 30_000;
+
 /** Reports a frontend failure through the desktop file logger.
  *
- * Identical failures inside a five-second window are collapsed into one entry
- * with a count, so a polling loop against an unavailable daemon does not write
- * a line every tick.
+ * Identical failures inside a five-second window (or a caller-supplied longer
+ * one) are collapsed into one entry with a count, so a polling loop against an
+ * unavailable daemon does not write a line every tick.
  */
-export function logError(source: string, cause: unknown, context?: Record<string, unknown>, level: LogLevel = "error") {
+export function logError(
+  source: string,
+  cause: unknown,
+  context?: Record<string, unknown>,
+  level: LogLevel = "error",
+  dedupeWindowMs: number = DEDUPE_WINDOW_MS,
+) {
   const message = errorText(cause);
   const key = `${level}:${source}:${message}`;
   const now = Date.now();
   const record = recent.get(key);
-  if (record && now - record.lastLogged < DEDUPE_WINDOW_MS) {
+  if (record && now - record.lastLogged < dedupeWindowMs) {
     record.count += 1;
     return;
   }
@@ -114,7 +128,7 @@ export function logError(source: string, cause: unknown, context?: Record<string
   recent.set(key, { lastLogged: now, count: 0 });
   if (recent.size > 200) {
     for (const [entryKey, entry] of recent) {
-      if (now - entry.lastLogged > DEDUPE_WINDOW_MS * 6) recent.delete(entryKey);
+      if (now - entry.lastLogged > Math.max(dedupeWindowMs, DEDUPE_WINDOW_MS) * 6) recent.delete(entryKey);
     }
   }
   const contextWithCount = previousCount > 0

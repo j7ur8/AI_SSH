@@ -37,13 +37,25 @@ mod proxy;
 mod updates;
 
 /// Logs a failed Tauri command and returns the message the frontend expects.
+///
+/// The daemon not being reachable yet is an expected startup and polling
+/// condition (the window polls every two seconds while the daemon is starting),
+/// so it is recorded at debug level; any other failure stays an error.
 fn command_error(command: &'static str, error: impl std::fmt::Display) -> String {
     let message = error.to_string();
-    error!(
-        command,
-        error = %aissh_logging::redact_text(&message),
-        "tauri command failed"
-    );
+    if message.starts_with("aisshd unavailable") {
+        tracing::debug!(
+            command,
+            error = %aissh_logging::redact_text(&message),
+            "tauri command failed"
+        );
+    } else {
+        error!(
+            command,
+            error = %aissh_logging::redact_text(&message),
+            "tauri command failed"
+        );
+    }
     message
 }
 
@@ -1179,6 +1191,11 @@ fn main() {
     // Held for the whole process lifetime so the background log writer stays
     // alive until the app exits.
     let _logging_guard = aissh_logging::init("desktop", cfg!(debug_assertions), LOG_RETENTION_DAYS);
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        "ai-ssh-desktop started"
+    );
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,

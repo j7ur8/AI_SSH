@@ -22,7 +22,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { CliView } from "./cli";
-import { installGlobalErrorHandlers, logError, logResolved } from "./logging";
+import { POLL_DEDUPE_WINDOW_MS, installGlobalErrorHandlers, logError, logResolved } from "./logging";
 import { McpView } from "./mcp";
 import { ProxyWindow } from "./proxy";
 import { createTerminal } from "./terminal";
@@ -135,7 +135,7 @@ function Dashboard() {
       }
     } catch (cause) {
       connectionErrorRef.current = true;
-      logError("Dashboard.loadSessions", cause, { operation: "sessions" });
+      logError("Dashboard.loadSessions", cause, { operation: "sessions" }, "error", POLL_DEDUPE_WINDOW_MS);
       setConnectionError(String(cause));
     }
   };
