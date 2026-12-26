@@ -6,7 +6,7 @@
 //! re-serialized copy of the structured payload.
 
 use aissh_config::{Config, Paths};
-use aissh_logging::LOG_RETENTION_DAYS;
+use aissh_logging::{LOG_RETENTION_DAYS, is_client_error};
 use aissh_protocol::{
     CommandInfo, CommandStatus, ErrorPayload, FileContentInfo, FileOutcome, FileStatInfo,
     MAX_WAIT_SECONDS, Request, RequestFrame, Response, ResponseData, TerminalEvent,
@@ -16,8 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     sync::atomic::{AtomicU64, Ordering},
     sync::{Mutex, OnceLock},
 };
@@ -27,6 +26,12 @@ use aissh_ipc::Stream;
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static TEXT_DECODERS: OnceLock<Mutex<HashMap<String, DecoderState>>> = OnceLock::new();
+/// Unknown JSON-RPC methods already reported in this process, so a client that
+/// keeps probing an unimplemented method is only warned about once.
+static WARNED_METHODS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// How many unknown method names are remembered; a misbehaving client must not
+/// be able to grow this set without bound.
+const MAX_WARNED_METHODS: usize = 64;
 
 /// Ceiling for the rendered `content[].text` channel. The structured payload is
 /// the machine-readable channel; this keeps a single-copy text rendering bounded
@@ -155,8 +160,17 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let _logging_guard = aissh_logging::init_mcp(LOG_RETENTION_DAYS);
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        "aissh-mcp started"
+    );
     if let Err(error) = run().await {
-        tracing::error!(%error, "aissh-mcp terminated with error");
+        tracing::error!(
+            %error,
+            pid = std::process::id(),
+            "aissh-mcp terminated with error"
+        );
         return Err(error);
     }
     Ok(())
@@ -171,7 +185,7 @@ async fn run() -> Result<()> {
         let message: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(error) => {
-                tracing::warn!(%error, "invalid JSON-RPC line");
+                tracing::warn!(%error, pid = std::process::id(), "invalid JSON-RPC line");
                 write_json(
                     &mut stdout,
                     &rpc_error(Value::Null, -32700, error.to_string()),
@@ -215,19 +229,38 @@ async fn run() -> Result<()> {
                         match daemon_call(&paths, &client_name, request).await {
                             Ok(data) => tool_result(id, public_json(data, &shaping, &paths), false),
                             Err(error) => {
-                                tracing::error!(
-                                    tool = name,
-                                    error = %aissh_logging::redact_text(&error.to_string()),
-                                    "tool call failed"
+                                let message = aissh_logging::redact_text(&error.to_string());
+                                // A structured error the daemon marked as a
+                                // client-side condition is a warning; a transport
+                                // failure or a real fault stays an error.
+                                let client_error = matches!(
+                                    &error,
+                                    CallError::Daemon(payload) if is_client_error(&payload.code)
                                 );
+                                if client_error {
+                                    tracing::warn!(
+                                        tool = name,
+                                        error = %message,
+                                        pid = std::process::id(),
+                                        "tool call failed"
+                                    );
+                                } else {
+                                    tracing::error!(
+                                        tool = name,
+                                        error = %message,
+                                        pid = std::process::id(),
+                                        "tool call failed"
+                                    );
+                                }
                                 tool_result(id, public_error(error), true)
                             }
                         }
                     }
                     Err(error) => {
-                        tracing::error!(
+                        tracing::warn!(
                             tool = name,
                             error = %error,
+                            pid = std::process::id(),
                             "tool arguments rejected"
                         );
                         tool_result(
@@ -239,13 +272,48 @@ async fn run() -> Result<()> {
                 }
             }
             _ => {
-                tracing::warn!(method, "unknown JSON-RPC method");
+                note_unknown_method(method);
                 rpc_error(id, -32601, format!("method {method:?} not found"))
             }
         };
         write_json(&mut stdout, &response).await?;
     }
     Ok(())
+}
+
+/// Reports an unknown JSON-RPC method once per process as a warning.
+///
+/// A client probing an unimplemented method (such as the `server/discover`
+/// protocol probe ZCode sends while negotiating capabilities) repeats the same
+/// call, so only the first one is worth a warning; later ones stay at debug.
+/// The set is capped so a client sending many distinct names cannot grow it
+/// without bound.
+fn note_unknown_method(method: &str) {
+    if should_warn_unknown_method(method) {
+        tracing::warn!(method, pid = std::process::id(), "unknown JSON-RPC method");
+    } else {
+        tracing::debug!(method, pid = std::process::id(), "unknown JSON-RPC method");
+    }
+}
+
+/// Whether this unknown method has not been reported yet. `server/discover` is
+/// the known capability probe, so it never warrants a warning.
+fn should_warn_unknown_method(method: &str) -> bool {
+    if method == "server/discover" {
+        return false;
+    }
+    let warned = WARNED_METHODS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut warned = warned
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if warned.contains(method) {
+        return false;
+    }
+    if warned.len() >= MAX_WARNED_METHODS {
+        return false;
+    }
+    warned.insert(method.to_owned());
+    true
 }
 
 async fn daemon_call(
@@ -1204,6 +1272,16 @@ fn object(properties: &[(&str, &str)], required: &[&str]) -> Value {
 mod tests {
     use super::*;
     use aissh_protocol::{EventProgress, StreamKind};
+
+    #[test]
+    fn server_discover_is_never_warned_and_other_unknown_methods_only_once() {
+        assert!(!should_warn_unknown_method("server/discover"));
+        assert!(!should_warn_unknown_method("server/discover"));
+        assert!(should_warn_unknown_method("test/unknown_once"));
+        assert!(!should_warn_unknown_method("test/unknown_once"));
+        // A distinct name still gets its own first warning, up to the cap.
+        assert!(should_warn_unknown_method("test/unknown_once_b"));
+    }
 
     fn event(sequence: u64, stream: StreamKind, payload: &[u8]) -> TerminalEvent {
         TerminalEvent {

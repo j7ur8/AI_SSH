@@ -90,7 +90,12 @@ async fn run() -> Result<()> {
     storage.interrupt_unfinished()?;
     storage.cleanup(config.retention_days)?;
     let manager = SessionManager::new(config, paths.clone(), storage);
-    info!(endpoint=%listener.endpoint().display(),"aisshd is ready");
+    info!(
+        endpoint = %listener.endpoint().display(),
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        "aisshd is ready"
+    );
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let reaper = Arc::clone(&manager);
     tokio::spawn(async move {
@@ -401,15 +406,30 @@ async fn serve_client(
             }
         };
         if let Err(error) = &result {
-            error!(
-                request_id,
-                operation,
-                client = %client_name,
-                error_code = %error.code,
-                retryable = error.retryable,
-                error_message = %aissh_logging::redact_text(&error.message),
-                "IPC request failed"
-            );
+            // Busy or missing sessions and rejected arguments are how a client
+            // behaves, not a daemon fault, so they are warnings; anything else
+            // stays an error.
+            if aissh_logging::is_client_error(&error.code) {
+                warn!(
+                    request_id,
+                    operation,
+                    client = %client_name,
+                    error_code = %error.code,
+                    retryable = error.retryable,
+                    error_message = %aissh_logging::redact_text(&error.message),
+                    "IPC request failed"
+                );
+            } else {
+                error!(
+                    request_id,
+                    operation,
+                    client = %client_name,
+                    error_code = %error.code,
+                    retryable = error.retryable,
+                    error_message = %aissh_logging::redact_text(&error.message),
+                    "IPC request failed"
+                );
+            }
         }
         write_frame(
             &mut stream,

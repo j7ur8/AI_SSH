@@ -30,6 +30,79 @@ pub enum LoggingError {
     Io(#[from] io::Error),
 }
 
+/// The longest error text kept in a log field, in bytes, including the
+/// truncation marker when the text had to be cut.
+pub const MAX_ERROR_TEXT_BYTES: usize = 512;
+
+/// Appended when [`sanitize_error_text`] shortens a message; its length counts
+/// against [`MAX_ERROR_TEXT_BYTES`].
+const TRUNCATION_SUFFIX: &str = "… (truncated)";
+
+/// Prepares a free-form error message for a log line.
+///
+/// Credentials are masked like [`redact_text`], URL query strings and fragments
+/// are removed because they can carry signed tokens (a release asset URL with a
+/// signature, for example), and the result is capped at
+/// [`MAX_ERROR_TEXT_BYTES`] so one dependency error cannot flood the file.
+pub fn sanitize_error_text(value: &str) -> String {
+    let redacted = redact_text(value);
+    let without_queries = strip_url_queries(&redacted);
+    if without_queries.len() <= MAX_ERROR_TEXT_BYTES {
+        return without_queries;
+    }
+    let budget = MAX_ERROR_TEXT_BYTES.saturating_sub(TRUNCATION_SUFFIX.len());
+    let mut end = budget.min(without_queries.len());
+    while !without_queries.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{TRUNCATION_SUFFIX}", &without_queries[..end])
+}
+
+/// Removes `?query` and `#fragment` from every URL in `value`, keeping the
+/// scheme, host and path.
+fn strip_url_queries(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find("://") {
+        out.push_str(&rest[..index + 3]);
+        let after = &rest[index + 3..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | '`' | ']' | '}')
+            })
+            .unwrap_or(after.len());
+        let url = &after[..end];
+        let cut = url.find(['?', '#']).unwrap_or(url.len());
+        out.push_str(&url[..cut]);
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Error codes that describe a client-side condition rather than a fault of the
+/// daemon or the remote host: a busy, missing or closed session, a rejected
+/// argument, or a capability the remote server does not have. They are still
+/// recorded, but as warnings, so real failures stand out in the log.
+pub fn is_client_error(code: &str) -> bool {
+    matches!(
+        code,
+        "SESSION_BUSY"
+            | "SESSION_NOT_FOUND"
+            | "SESSION_CLOSED"
+            | "SESSION_DISCONNECTED"
+            | "TARGET_NOT_FOUND"
+            | "COMMAND_NOT_FOUND"
+            | "COMMAND_NOT_RUNNING"
+            | "PTY_NOT_OPEN"
+            | "FILE_EXISTS"
+            | "INTERACTIVE_REQUIRED"
+            | "INVALID_ARGUMENT"
+            | "SFTP_UNAVAILABLE"
+    )
+}
+
 /// Holds the non-blocking writer's worker thread alive for the process lifetime.
 #[must_use = "dropping the guard stops the background log writer"]
 pub struct LoggingGuard {
@@ -539,5 +612,54 @@ mod tests {
         assert!(!redacted.contains("alice:pw"));
         assert!(redacted.contains("auth failed"));
         assert!(redacted.contains("https://[redacted]@example.com/path"));
+    }
+
+    #[test]
+    fn error_text_drops_url_queries_and_is_capped() {
+        let text = "download failed for https://github.com/a/b/releases/download/v1/x.exe?signature=abc123&expires=1 after 3 tries";
+        let cleaned = sanitize_error_text(text);
+        assert!(!cleaned.contains("abc123"));
+        assert!(!cleaned.contains("signature="));
+        assert!(cleaned.contains("https://github.com/a/b/releases/download/v1/x.exe"));
+        assert!(cleaned.contains("after 3 tries"));
+
+        let long = format!("{} {}", "x".repeat(2000), "password=s3cret");
+        let cleaned = sanitize_error_text(&long);
+        assert!(!cleaned.contains("s3cret"));
+        assert!(cleaned.len() <= MAX_ERROR_TEXT_BYTES);
+        assert!(cleaned.ends_with("(truncated)"));
+    }
+
+    #[test]
+    fn client_side_error_codes_are_distinguished_from_faults() {
+        for code in [
+            "SESSION_BUSY",
+            "SESSION_NOT_FOUND",
+            "SESSION_CLOSED",
+            "SESSION_DISCONNECTED",
+            "TARGET_NOT_FOUND",
+            "COMMAND_NOT_FOUND",
+            "COMMAND_NOT_RUNNING",
+            "PTY_NOT_OPEN",
+            "FILE_EXISTS",
+            "INTERACTIVE_REQUIRED",
+            "INVALID_ARGUMENT",
+            "SFTP_UNAVAILABLE",
+        ] {
+            assert!(is_client_error(code), "{code} must be a client error");
+        }
+        for code in [
+            "AUTH_FAILED",
+            "SSH_ERROR",
+            "REMOTE_COMMAND_FAILED",
+            "REMOTE_TIMEOUT",
+            "LOCAL_IO_ERROR",
+            "INTERNAL",
+            "PROTOCOL_MISMATCH",
+            "DAEMON_UNAVAILABLE",
+            "UNKNOWN_THING",
+        ] {
+            assert!(!is_client_error(code), "{code} must stay an error");
+        }
     }
 }
