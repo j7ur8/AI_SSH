@@ -260,8 +260,16 @@ impl SessionManager {
         {
             Ok(connection) => {
                 let fingerprint = connection.fingerprint().to_owned();
-                *runtime.connection.lock().await = Some(Arc::new(connection));
+                // Hold the status lock across the install so a close() that
+                // ran during dialing cannot be overwritten with Ready.
                 let mut info = runtime.info.write().await;
+                if info.status == SessionStatus::Closed {
+                    drop(info);
+                    let _ = connection.disconnect().await;
+                    return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
+                }
+                let connection = Arc::new(connection);
+                *runtime.connection.lock().await = Some(Arc::clone(&connection));
                 info.status = SessionStatus::Ready;
                 info.host_fingerprint = Some(fingerprint);
                 info.updated_at = Utc::now();
@@ -270,10 +278,13 @@ impl SessionManager {
             }
             Err(error) => {
                 let mut info = runtime.info.write().await;
-                info.status = SessionStatus::Failed;
-                info.updated_at = Utc::now();
-                info.closed_at = Some(info.updated_at);
-                self.storage.upsert_session(&info).map_err(internal)?;
+                // A close() that landed while dialing stays Closed.
+                if info.status != SessionStatus::Closed {
+                    info.status = SessionStatus::Failed;
+                    info.updated_at = Utc::now();
+                    info.closed_at = Some(info.updated_at);
+                    self.storage.upsert_session(&info).map_err(internal)?;
+                }
                 Err(classify_error(error))
             }
         }
@@ -291,6 +302,10 @@ impl SessionManager {
         runtime: &Arc<SessionRuntime>,
     ) -> ApiResult<Arc<SshConnection>> {
         {
+            let info = runtime.info.read().await;
+            if info.status == SessionStatus::Closed {
+                return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
+            }
             let slot = runtime.connection.lock().await;
             if let Some(connection) = slot.as_ref()
                 && !connection.is_closed()
@@ -299,6 +314,17 @@ impl SessionManager {
             }
         }
         let connection = self.connect_runtime(runtime).await?;
+        // Keep the status read lock until the new handle is installed, so
+        // close() cannot publish Closed between this check and the install:
+        // it takes info.write() first and only then drains the connection slot.
+        let info = runtime.info.read().await;
+        if info.status == SessionStatus::Closed {
+            // close() ran while we were dialing; the new handle was never seen
+            // by it, so discard it rather than resurrecting the connection.
+            drop(info);
+            let _ = connection.disconnect().await;
+            return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
+        }
         let mut slot = runtime.connection.lock().await;
         // Another caller may have reconnected while we were dialing.
         if let Some(existing) = slot.as_ref()
@@ -348,21 +374,26 @@ impl SessionManager {
                 Ok(connection) => {
                     let fingerprint = connection.fingerprint().to_owned();
                     let mut info = runtime.info.write().await;
-                    if info.status != SessionStatus::Closed {
-                        // Only a session that had no live work is "Ready"; leave
-                        // an in-flight exec or PTY status alone.
-                        if matches!(
-                            info.status,
-                            SessionStatus::Connecting
-                                | SessionStatus::Disconnected
-                                | SessionStatus::Failed
-                        ) {
-                            info.status = SessionStatus::Ready;
-                        }
-                        info.host_fingerprint = Some(fingerprint);
-                        info.updated_at = Utc::now();
-                        let _ = self.storage.upsert_session(&info);
+                    if info.status == SessionStatus::Closed {
+                        // The session was closed while this dial was in flight;
+                        // do not hand back a connection close() cannot see.
+                        drop(info);
+                        let _ = connection.disconnect().await;
+                        return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
                     }
+                    // Only a session that had no live work is "Ready"; leave
+                    // an in-flight exec or PTY status alone.
+                    if matches!(
+                        info.status,
+                        SessionStatus::Connecting
+                            | SessionStatus::Disconnected
+                            | SessionStatus::Failed
+                    ) {
+                        info.status = SessionStatus::Ready;
+                    }
+                    info.host_fingerprint = Some(fingerprint);
+                    info.updated_at = Utc::now();
+                    let _ = self.storage.upsert_session(&info);
                     return Ok(Arc::new(connection));
                 }
                 Err(error) => {
@@ -403,7 +434,33 @@ impl SessionManager {
     }
 
     pub async fn close(&self, session_id: &str) -> ApiResult<()> {
-        let runtime = self.runtime(session_id).await?;
+        let runtime = self.sessions.read().await.get(session_id).cloned();
+        let Some(runtime) = runtime else {
+            // Closing a session that was already closed (and therefore freed
+            // from the runtime map) is a no-op; the history stays in storage.
+            return match self.storage.session(session_id).map_err(internal)? {
+                Some(info) if info.status == SessionStatus::Closed => Ok(()),
+                _ => Err(session_not_found(session_id)),
+            };
+        };
+        {
+            let mut info = runtime.info.write().await;
+            // Publish Closed before cancelling work: a start that is about to
+            // flip the status re-checks it under this lock and bails out.
+            // Write storage first and only then mirror it in memory, so an
+            // upsert failure leaves the session retryable instead of half
+            // closed: a later close() must not skip the pending write.
+            // A retry of close keeps the first close timestamp.
+            if info.status != SessionStatus::Closed {
+                let mut next = info.clone();
+                next.status = SessionStatus::Closed;
+                next.current_command = None;
+                next.updated_at = Utc::now();
+                next.closed_at = Some(next.updated_at);
+                self.storage.upsert_session(&next).map_err(internal)?;
+                *info = next;
+            }
+        }
         if let Some(foreground) = runtime.foreground.lock().await.take() {
             match foreground {
                 Foreground::Exec { cancel, .. } => cancel.cancel(),
@@ -418,12 +475,10 @@ impl SessionManager {
         if let Some(connection) = runtime.connection.lock().await.take() {
             let _ = connection.disconnect().await;
         }
-        let mut info = runtime.info.write().await;
-        info.status = SessionStatus::Closed;
-        info.current_command = None;
-        info.updated_at = Utc::now();
-        info.closed_at = Some(info.updated_at);
-        self.storage.upsert_session(&info).map_err(internal)
+        // Drop the runtime so later calls hit the storage lookup and a closed
+        // session cannot accumulate in memory.
+        self.sessions.write().await.remove(session_id);
+        Ok(())
     }
 
     pub async fn exec_start(
@@ -473,12 +528,21 @@ impl SessionManager {
         }
         let runtime = self.runtime(session_id).await?;
         let mut foreground = runtime.foreground.lock().await;
-        if !background && foreground.is_some() {
-            return Err(ErrorPayload::new(
-                "SESSION_BUSY",
-                "session already has a foreground exec or PTY",
-            )
-            .retryable());
+        // Hold the status read lock across both checks: releasing it between
+        // them would let close() publish Closed after the check and still let
+        // this request report SESSION_BUSY instead of SESSION_CLOSED.
+        {
+            let info = runtime.info.read().await;
+            if info.status == SessionStatus::Closed {
+                return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
+            }
+            if !background && foreground.is_some() {
+                return Err(ErrorPayload::new(
+                    "SESSION_BUSY",
+                    "session already has a foreground exec or PTY",
+                )
+                .retryable());
+            }
         }
         let remote_command = build_command(command, cwd, &env).map_err(classify_error)?;
         let connection = self.connection_for(&runtime).await?;
@@ -519,13 +583,20 @@ impl SessionManager {
             });
         }
         drop(foreground);
-        if !background {
+        {
             let mut info = runtime.info.write().await;
-            info.status = SessionStatus::ExecRunning;
-            info.current_command = Some(command.into());
-            info.last_exit_code = None;
-            info.updated_at = now;
-            self.storage.upsert_session(&info).map_err(internal)?;
+            // If close() ran while this start was opening its channel, the exec
+            // request has already been sent, so the command exists on the
+            // remote side: report it normally and leave the session Closed
+            // instead of pretending the command never started. run_exec still
+            // carries the command to a terminal state in storage.
+            if info.status != SessionStatus::Closed && !background {
+                info.status = SessionStatus::ExecRunning;
+                info.current_command = Some(command.into());
+                info.last_exit_code = None;
+                info.updated_at = now;
+                self.storage.upsert_session(&info).map_err(internal)?;
+            }
         }
         let manager = Arc::clone(self);
         let command_task = command_info.clone();
@@ -809,12 +880,18 @@ impl SessionManager {
     ) -> ApiResult<SessionInfo> {
         let runtime = self.runtime(session_id).await?;
         let mut foreground = runtime.foreground.lock().await;
-        if foreground.is_some() {
-            return Err(ErrorPayload::new(
-                "SESSION_BUSY",
-                "session already has a foreground exec or PTY",
-            )
-            .retryable());
+        {
+            let info = runtime.info.read().await;
+            if info.status == SessionStatus::Closed {
+                return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
+            }
+            if foreground.is_some() {
+                return Err(ErrorPayload::new(
+                    "SESSION_BUSY",
+                    "session already has a foreground exec or PTY",
+                )
+                .retryable());
+            }
         }
         let connection = self.connection_for(&runtime).await?;
         let (reader, writer) = match connection
@@ -836,6 +913,19 @@ impl SessionManager {
         drop(foreground);
         {
             let mut info = runtime.info.write().await;
+            if info.status == SessionStatus::Closed {
+                // The session was closed while the PTY was being opened; drop
+                // the channel instead of resurrecting it as PtyOpen.
+                drop(info);
+                {
+                    let mut slot = runtime.foreground.lock().await;
+                    if matches!(&*slot, Some(Foreground::Pty { id, .. }) if id == &pty_id) {
+                        *slot = None;
+                    }
+                }
+                let _ = writer.close().await;
+                return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
+            }
             info.status = SessionStatus::PtyOpen;
             info.current_command = Some("Interactive shell".into());
             info.updated_at = Utc::now();
@@ -1074,6 +1164,11 @@ impl SessionManager {
         let _ = self.storage.cleanup(config.retention_days);
         let sessions: Vec<_> = self.sessions.read().await.values().cloned().collect();
         for runtime in sessions {
+            if runtime.info.read().await.status == SessionStatus::Closed {
+                // `close()` normally drops a closed runtime from the map; skip
+                // it here so a stray entry can never be re-closed every tick.
+                continue;
+            }
             let elapsed = runtime
                 .last_activity
                 .lock()
@@ -1135,12 +1230,18 @@ impl SessionManager {
             .send_modify(|value| *value = value.wrapping_add(1));
     }
     async fn runtime(&self, id: &str) -> ApiResult<Arc<SessionRuntime>> {
-        self.sessions
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| session_not_found(id))
+        if let Some(runtime) = self.sessions.read().await.get(id).cloned() {
+            return Ok(runtime);
+        }
+        // A session closed by `close()` is freed from the map but kept in
+        // storage as history; report the same SESSION_CLOSED a live Close
+        // produced instead of pretending it never existed.
+        if let Some(info) = self.storage.session(id).map_err(internal)?
+            && info.status == SessionStatus::Closed
+        {
+            return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
+        }
+        Err(session_not_found(id))
     }
 
     /// A live connection plus an SFTP subsystem channel on it.
@@ -2172,5 +2273,230 @@ mod tests {
             summaries[0].seconds_since_last_output.is_none(),
             "a running command with no output yet has no output age"
         );
+    }
+
+    /// Builds a manager with one idle session whose activity is already old.
+    async fn manager_with_idle_session(
+        session_id: &str,
+    ) -> (Arc<SessionManager>, Arc<SessionRuntime>) {
+        let storage = Arc::new(Storage::open(std::path::Path::new(":memory:"), 1).unwrap());
+        let runtime = test_runtime(session_id, false);
+        {
+            let mut info = runtime.info.write().await;
+            info.status = SessionStatus::Idle;
+        }
+        // `last_activity` is a StdMutex<Instant>; move it back beyond the
+        // default 1800s idle timeout.
+        {
+            let mut value = runtime.last_activity.lock().unwrap();
+            *value = Instant::now() - Duration::from_secs(3600);
+        }
+        let manager = SessionManager::new(
+            Config::default_config(),
+            Paths::under(PathBuf::from("/unused")),
+            storage,
+        );
+        manager
+            .storage
+            .upsert_session(&runtime.info.read().await.clone())
+            .unwrap();
+        (manager, runtime)
+    }
+
+    #[tokio::test]
+    async fn closing_an_idle_session_frees_the_runtime_and_keeps_history() {
+        let (manager, runtime) = manager_with_idle_session("idle-session").await;
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("idle-session".into(), Arc::clone(&runtime));
+
+        manager.close("idle-session").await.unwrap();
+
+        assert!(
+            !manager.sessions.read().await.contains_key("idle-session"),
+            "a closed runtime must not stay in memory"
+        );
+        let stored = manager.storage.session("idle-session").unwrap().unwrap();
+        assert_eq!(stored.status, SessionStatus::Closed);
+        assert!(stored.closed_at.is_some());
+        assert_eq!(
+            manager.status("idle-session").await.unwrap().status,
+            SessionStatus::Closed,
+            "history must remain queryable from storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn reap_idle_closes_once_and_keeps_the_first_close_timestamp() {
+        let (manager, runtime) = manager_with_idle_session("idle-session").await;
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("idle-session".into(), Arc::clone(&runtime));
+
+        manager.reap_idle().await;
+        let first = manager
+            .storage
+            .session("idle-session")
+            .unwrap()
+            .unwrap()
+            .closed_at
+            .expect("reaping must stamp closed_at");
+        assert!(
+            !manager.sessions.read().await.contains_key("idle-session"),
+            "the reaper must free the closed runtime"
+        );
+
+        // A later tick must be a no-op: the runtime is gone and close() is
+        // idempotent for an already closed session.
+        manager.reap_idle().await;
+        manager.close("idle-session").await.unwrap();
+        let second = manager
+            .storage
+            .session("idle-session")
+            .unwrap()
+            .unwrap()
+            .closed_at
+            .unwrap();
+        assert_eq!(
+            first, second,
+            "closed_at must not move on every reaper tick"
+        );
+    }
+
+    #[tokio::test]
+    async fn operations_on_a_closed_session_report_session_closed() {
+        let (manager, runtime) = manager_with_idle_session("idle-session").await;
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("idle-session".into(), Arc::clone(&runtime));
+        manager.close("idle-session").await.unwrap();
+
+        let error = manager.shell_write("idle-session", b"x").await.unwrap_err();
+        assert_eq!(error.code, "SESSION_CLOSED");
+        let error = manager
+            .exec_start("idle-session", "true", None, BTreeMap::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "SESSION_CLOSED");
+    }
+
+    /// A request that already holds the runtime handle when close() runs must
+    /// not flip the session back to ExecRunning afterwards.
+    #[tokio::test]
+    async fn a_start_holding_a_closed_runtime_is_rejected() {
+        let (manager, runtime) = manager_with_idle_session("idle-session").await;
+        {
+            let mut info = runtime.info.write().await;
+            info.status = SessionStatus::Closed;
+        }
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("idle-session".into(), Arc::clone(&runtime));
+
+        let error = manager
+            .exec_start("idle-session", "true", None, BTreeMap::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "SESSION_CLOSED");
+        assert_eq!(
+            manager.status("idle-session").await.unwrap().status,
+            SessionStatus::Closed
+        );
+    }
+
+    /// close() publishes Closed before it drains the foreground slot, so a
+    /// start arriving in that window must hear SESSION_CLOSED, not SESSION_BUSY.
+    #[tokio::test]
+    async fn a_closed_session_reports_closed_before_busy() {
+        let (manager, runtime) = manager_with_idle_session("idle-session").await;
+        {
+            let mut info = runtime.info.write().await;
+            info.status = SessionStatus::Closed;
+        }
+        *runtime.foreground.lock().await = Some(Foreground::Exec {
+            command_id: "still-draining".into(),
+            cancel: CancellationToken::new(),
+        });
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("idle-session".into(), Arc::clone(&runtime));
+
+        let error = manager
+            .exec_start("idle-session", "true", None, BTreeMap::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "SESSION_CLOSED");
+    }
+
+    /// A closed runtime must not hand out a connection or dial a new one.
+    #[tokio::test]
+    async fn connection_lookup_refuses_a_closed_runtime() {
+        let (manager, runtime) = manager_with_idle_session("idle-session").await;
+        {
+            let mut info = runtime.info.write().await;
+            info.status = SessionStatus::Closed;
+        }
+
+        let error = manager
+            .connection_for(&runtime)
+            .await
+            .err()
+            .expect("a closed runtime must not yield a connection");
+        assert_eq!(error.code, "SESSION_CLOSED");
+
+        let error = manager
+            .connect_runtime(&runtime)
+            .await
+            .err()
+            .expect("a closed runtime must not dial a connection");
+        assert_eq!(error.code, "SESSION_CLOSED");
+    }
+
+    /// A start racing a close must either be refused as closed or see the
+    /// still-occupied foreground; it must never resurrect the session.
+    #[tokio::test]
+    async fn close_and_start_racing_never_leaves_a_running_session() {
+        for _ in 0..25 {
+            let (manager, runtime) = manager_with_idle_session("idle-session").await;
+            *runtime.foreground.lock().await = Some(Foreground::Exec {
+                command_id: "occupied".into(),
+                cancel: CancellationToken::new(),
+            });
+            manager
+                .sessions
+                .write()
+                .await
+                .insert("idle-session".into(), Arc::clone(&runtime));
+
+            let (closed, started) = tokio::join!(
+                manager.close("idle-session"),
+                manager.exec_start("idle-session", "true", None, BTreeMap::new(), None),
+            );
+            closed.unwrap();
+            let error = started.expect_err("a start racing a close must not succeed");
+            assert!(
+                matches!(error.code.as_str(), "SESSION_CLOSED" | "SESSION_BUSY"),
+                "unexpected error after a close race: {error:?}"
+            );
+            assert_eq!(
+                manager.status("idle-session").await.unwrap().status,
+                SessionStatus::Closed,
+                "a racing start must not leave the session open"
+            );
+            assert!(
+                !manager.sessions.read().await.contains_key("idle-session"),
+                "the closed runtime must be freed even under a racing start"
+            );
+        }
     }
 }

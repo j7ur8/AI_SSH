@@ -100,6 +100,10 @@ pub fn parent_of(remote: &str) -> Option<String> {
 }
 
 /// Maps an SFTP failure onto the daemon's stable error-code vocabulary.
+///
+/// For a status reply the detail is the status code's own display text: the
+/// server's `error_message` is usually a copy of it (OpenSSH sends "No such
+/// file"), which made the line read "No such file: No such file".
 pub fn sftp_error(error: SftpError, path: &str) -> anyhow::Error {
     let code = match &error {
         SftpError::Status(status) => match status.status_code {
@@ -111,7 +115,11 @@ pub fn sftp_error(error: SftpError, path: &str) -> anyhow::Error {
         SftpError::Timeout => "REMOTE_TIMEOUT",
         _ => "REMOTE_IO_ERROR",
     };
-    anyhow::anyhow!("{code}: {path}: {error}")
+    let detail = match &error {
+        SftpError::Status(status) => status.status_code.to_string(),
+        _ => error.to_string(),
+    };
+    anyhow::anyhow!("{code}: {path}: {detail}")
 }
 
 pub fn local_error(error: std::io::Error, path: &Path) -> anyhow::Error {
@@ -480,12 +488,12 @@ mod tests {
             SftpError::Status(russh_sftp::protocol::Status {
                 id: 0,
                 status_code: StatusCode::NoSuchFile,
-                error_message: "gone".into(),
+                error_message: "No such file".into(),
                 language_tag: "en".into(),
             }),
             "/tmp/gone",
         );
-        assert!(error.to_string().starts_with("FILE_NOT_FOUND: "));
+        assert_eq!(error.to_string(), "FILE_NOT_FOUND: /tmp/gone: No such file");
     }
 
     #[test]
@@ -499,7 +507,10 @@ mod tests {
             }),
             "/root/secret",
         );
-        assert!(error.to_string().starts_with("PERMISSION_DENIED: "));
+        assert_eq!(
+            error.to_string(),
+            "PERMISSION_DENIED: /root/secret: Permission denied"
+        );
     }
 
     #[test]

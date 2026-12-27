@@ -83,8 +83,9 @@ fn strip_url_queries(value: &str) -> String {
 
 /// Error codes that describe a client-side condition rather than a fault of the
 /// daemon or the remote host: a busy, missing or closed session, a rejected
-/// argument, or a capability the remote server does not have. They are still
-/// recorded, but as warnings, so real failures stand out in the log.
+/// argument, an addressed path that is missing or forbidden, or a capability
+/// the remote server does not have. They are still recorded, but as warnings,
+/// so real failures stand out in the log.
 pub fn is_client_error(code: &str) -> bool {
     matches!(
         code,
@@ -97,6 +98,8 @@ pub fn is_client_error(code: &str) -> bool {
             | "COMMAND_NOT_RUNNING"
             | "PTY_NOT_OPEN"
             | "FILE_EXISTS"
+            | "FILE_NOT_FOUND"
+            | "PERMISSION_DENIED"
             | "INTERACTIVE_REQUIRED"
             | "INVALID_ARGUMENT"
             | "SFTP_UNAVAILABLE"
@@ -642,6 +645,8 @@ mod tests {
             "COMMAND_NOT_RUNNING",
             "PTY_NOT_OPEN",
             "FILE_EXISTS",
+            "FILE_NOT_FOUND",
+            "PERMISSION_DENIED",
             "INTERACTIVE_REQUIRED",
             "INVALID_ARGUMENT",
             "SFTP_UNAVAILABLE",
