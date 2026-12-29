@@ -41,11 +41,54 @@ impl Storage {
     }
 
     pub fn interrupt_unfinished(&self) -> Result<(), StorageError> {
-        let now = Utc::now().to_rfc3339();
-        self.conn()?.execute(
-            "UPDATE sessions SET status='interrupted',updated_at=?1,closed_at=?1 WHERE status NOT IN ('closed','failed','disconnected','interrupted')",
-            [now],
+        let now = Utc::now();
+        let now_text = now.to_rfc3339();
+        let mut conn = self.conn()?;
+        let transaction = conn.transaction()?;
+        transaction.execute(
+            "UPDATE sessions SET status='interrupted',current_command=NULL,updated_at=?1,closed_at=?1 WHERE status NOT IN ('closed','failed','disconnected','interrupted')",
+            [&now_text],
         )?;
+        // A build before the command recovery could leave an interrupted
+        // session still advertising the command it lost; clear that too while
+        // keeping its original interruption timestamps.
+        transaction.execute(
+            "UPDATE sessions SET current_command=NULL WHERE status='interrupted' AND current_command IS NOT NULL",
+            [],
+        )?;
+        // Any command still marked running has lost the task that would have
+        // written its terminal state when the previous daemon exited. Close
+        // those rows in the same transaction, including rows whose session was
+        // already marked interrupted by an older build. The remote process
+        // state is unknown, so the command becomes `interrupted` without a
+        // fabricated exit code; recorded events and byte counts stay intact.
+        let unfinished = {
+            let mut stmt = transaction.prepare(
+                "SELECT c.id,c.started_at,s.closed_at FROM commands c LEFT JOIN sessions s ON s.id=c.session_id WHERE c.status='running'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (id, started_at, closed_at) in unfinished {
+            // Recovery runs on daemon startup and must not panic on a corrupt
+            // timestamp row: fall back to `now` instead.
+            let started_at = parse_time_opt(&started_at);
+            let finished_at = closed_at.as_deref().and_then(parse_time_opt).unwrap_or(now);
+            let finished_at = started_at
+                .map(|started| finished_at.max(started))
+                .unwrap_or(finished_at);
+            transaction.execute(
+                "UPDATE commands SET status='interrupted',exit_code=NULL,finished_at=?2 WHERE id=?1 AND status='running'",
+                params![id, finished_at.to_rfc3339()],
+            )?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -260,6 +303,12 @@ fn parse_time(value: String) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+fn parse_time_opt(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
 fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
     let status: String = row.get(5)?;
     Ok(SessionInfo {
@@ -366,6 +415,149 @@ mod tests {
             updated_at: now,
             closed_at: None,
         }
+    }
+
+    #[test]
+    fn interrupt_unfinished_closes_running_commands_and_keeps_output() {
+        let store = Storage::open(Path::new(":memory:"), 1).unwrap();
+        let mut session = with_session("s");
+        session.current_command = Some("sleep 900".into());
+        store.upsert_session(&session).unwrap();
+        store
+            .insert_command(&with_command("c", "s", CommandStatus::Running, "sleep 900"))
+            .unwrap();
+        let mut event = TerminalEvent {
+            session_id: "s".into(),
+            command_id: Some("c".into()),
+            sequence: 1,
+            timestamp: Utc::now(),
+            stream: StreamKind::Stdout,
+            payload: b"partial".to_vec(),
+            persisted: true,
+        };
+        store.append_event(&mut event).unwrap();
+
+        store.interrupt_unfinished().unwrap();
+
+        let session = store.session("s").unwrap().unwrap();
+        assert_eq!(session.status, SessionStatus::Interrupted);
+        assert!(session.current_command.is_none());
+        let closed_at = session
+            .closed_at
+            .expect("interrupted session has closed_at");
+        let command = store.command("c").unwrap().unwrap();
+        assert_eq!(command.status, CommandStatus::Interrupted);
+        assert_eq!(command.exit_code, None, "no exit status may be fabricated");
+        let finished_at = command
+            .finished_at
+            .expect("interrupted command has finished_at");
+        assert_eq!(finished_at, closed_at);
+        assert_eq!(command.output_bytes, 7);
+        assert_eq!(store.events_for_command("c", 0, 1024).unwrap().0.len(), 1);
+        assert!(
+            store.commands(None, false, 50).unwrap().is_empty(),
+            "no command may remain listed as running after recovery"
+        );
+    }
+
+    #[test]
+    fn interrupt_unfinished_is_idempotent_and_fixes_a_stale_parent() {
+        let store = Storage::open(Path::new(":memory:"), 1).unwrap();
+        let now = Utc::now();
+        let mut session = with_session("s");
+        session.status = SessionStatus::Interrupted;
+        session.current_command = Some("work".into());
+        session.closed_at = Some(now - Duration::seconds(10));
+        session.updated_at = now - Duration::seconds(10);
+        store.upsert_session(&session).unwrap();
+        let mut stale = with_command("c", "s", CommandStatus::Running, "work");
+        stale.started_at = now - Duration::seconds(60);
+        store.insert_command(&stale).unwrap();
+        store
+            .insert_command(&with_command("done", "s", CommandStatus::Completed, "ok"))
+            .unwrap();
+
+        store.interrupt_unfinished().unwrap();
+        let first = store.command("c").unwrap().unwrap();
+        assert_eq!(first.status, CommandStatus::Interrupted);
+        assert_eq!(
+            first.finished_at, session.closed_at,
+            "the command adopts the session's existing close timestamp"
+        );
+        assert_eq!(
+            store.command("done").unwrap().unwrap().status,
+            CommandStatus::Completed,
+            "finished commands must be left alone"
+        );
+
+        store.interrupt_unfinished().unwrap();
+        let second = store.command("c").unwrap().unwrap();
+        assert_eq!(
+            first.finished_at, second.finished_at,
+            "recovery is idempotent"
+        );
+        let repaired = store.session("s").unwrap().unwrap();
+        assert_eq!(
+            repaired.closed_at, session.closed_at,
+            "an already interrupted session keeps its close timestamp"
+        );
+        assert!(
+            repaired.current_command.is_none(),
+            "a stale interrupted session no longer advertises a running command"
+        );
+    }
+
+    #[test]
+    fn interrupt_unfinished_tolerates_a_corrupt_timestamp() {
+        let store = Storage::open(Path::new(":memory:"), 1).unwrap();
+        let mut session = with_session("s");
+        session.closed_at = Some(Utc::now());
+        store.upsert_session(&session).unwrap();
+        store
+            .insert_command(&with_command("c", "s", CommandStatus::Running, "work"))
+            .unwrap();
+        store
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE commands SET started_at='not-a-timestamp' WHERE id='c'",
+                [],
+            )
+            .unwrap();
+
+        store
+            .interrupt_unfinished()
+            .expect("corrupt timestamps must not abort startup recovery");
+
+        let conn = store.conn().unwrap();
+        let (status, finished_at): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status,finished_at FROM commands WHERE id='c'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "interrupted");
+        assert!(finished_at.is_some());
+    }
+
+    #[test]
+    fn interrupt_unfinished_never_backdates_a_future_command() {
+        let store = Storage::open(Path::new(":memory:"), 1).unwrap();
+        store.upsert_session(&with_session("s")).unwrap();
+        let mut command = with_command("c", "s", CommandStatus::Running, "future");
+        command.started_at = Utc::now() + Duration::hours(1);
+        store.insert_command(&command).unwrap();
+
+        store.interrupt_unfinished().unwrap();
+
+        let stored = store.command("c").unwrap().unwrap();
+        assert_eq!(stored.status, CommandStatus::Interrupted);
+        assert_eq!(
+            stored.finished_at,
+            Some(command.started_at),
+            "finished_at must never precede started_at"
+        );
     }
 
     #[test]

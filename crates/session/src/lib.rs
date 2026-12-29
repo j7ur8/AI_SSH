@@ -54,10 +54,23 @@ struct SessionRuntime {
     live_tail_dropped: AtomicBool,
     last_activity: StdMutex<Instant>,
     last_output_at: StdMutex<Option<Instant>>,
+    /// Per-command timestamp of the last output event, so one command's output
+    /// does not make another quiet command look active.
+    command_output_at: StdMutex<HashMap<String, Instant>>,
     live_events: StdMutex<VecDeque<TerminalEvent>>,
     /// Bumped after every recorded event and on every command transition, so a
     /// polling caller can block instead of sleeping in a client-side loop.
     events_tx: watch::Sender<u64>,
+}
+
+/// Statuses that end a session's life. Once a session reaches one of them,
+/// asynchronous work that still holds its runtime must not revive it or rewrite
+/// its history, and a retried close() is a no-op.
+fn is_terminal(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Closed | SessionStatus::Interrupted | SessionStatus::Failed
+    )
 }
 
 enum Foreground {
@@ -117,7 +130,7 @@ fn progress_for(
     EventProgress {
         // A finished command has no meaningful "time since last output".
         seconds_since_last_output: if running {
-            seconds_since_output(runtime)
+            seconds_since_command_output(runtime, &command.id)
         } else {
             None
         },
@@ -147,6 +160,21 @@ fn shell_progress(
 fn seconds_since_output(runtime: Option<&Arc<SessionRuntime>>) -> Option<u64> {
     runtime
         .and_then(|runtime| runtime.last_output_at.lock().ok().and_then(|value| *value))
+        .map(|instant| instant.elapsed().as_secs())
+}
+
+fn seconds_since_command_output(
+    runtime: Option<&Arc<SessionRuntime>>,
+    command_id: &str,
+) -> Option<u64> {
+    runtime
+        .and_then(|runtime| {
+            runtime
+                .command_output_at
+                .lock()
+                .ok()
+                .and_then(|value| value.get(command_id).copied())
+        })
         .map(|instant| instant.elapsed().as_secs())
 }
 
@@ -242,6 +270,7 @@ impl SessionManager {
             live_tail_dropped: AtomicBool::new(false),
             last_activity: StdMutex::new(Instant::now()),
             last_output_at: StdMutex::new(None),
+            command_output_at: StdMutex::new(HashMap::new()),
             live_events: StdMutex::new(VecDeque::new()),
             events_tx: watch::channel(0).0,
         });
@@ -263,7 +292,7 @@ impl SessionManager {
                 // Hold the status lock across the install so a close() that
                 // ran during dialing cannot be overwritten with Ready.
                 let mut info = runtime.info.write().await;
-                if info.status == SessionStatus::Closed {
+                if is_terminal(&info.status) {
                     drop(info);
                     let _ = connection.disconnect().await;
                     return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
@@ -277,14 +306,38 @@ impl SessionManager {
                 Ok(info.clone())
             }
             Err(error) => {
-                let mut info = runtime.info.write().await;
-                // A close() that landed while dialing stays Closed.
-                if info.status != SessionStatus::Closed {
-                    info.status = SessionStatus::Failed;
-                    info.updated_at = Utc::now();
-                    info.closed_at = Some(info.updated_at);
-                    self.storage.upsert_session(&info).map_err(internal)?;
+                let (id, persist_result) = {
+                    let mut info = runtime.info.write().await;
+                    // A close() that landed while dialing stays Closed.
+                    let persist_result = if !is_terminal(&info.status) {
+                        let mut next = info.clone();
+                        next.status = SessionStatus::Failed;
+                        next.updated_at = Utc::now();
+                        next.closed_at = Some(next.updated_at);
+                        match self.storage.upsert_session(&next) {
+                            Ok(()) => {
+                                *info = next;
+                                Ok(())
+                            }
+                            Err(error) => Err(internal(error)),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    (info.id.clone(), persist_result)
+                };
+                // A failed create() is terminal and the caller never receives a
+                // session id to operate on, so free the runtime instead of
+                // leaving it in the map until the idle reaper rewrites it to
+                // Closed. Compare pointers so a concurrent replacement is kept.
+                let mut sessions = self.sessions.write().await;
+                if sessions
+                    .get(&id)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &runtime))
+                {
+                    sessions.remove(&id);
                 }
+                persist_result?;
                 Err(classify_error(error))
             }
         }
@@ -303,8 +356,16 @@ impl SessionManager {
     ) -> ApiResult<Arc<SshConnection>> {
         {
             let info = runtime.info.read().await;
-            if info.status == SessionStatus::Closed {
+            if is_terminal(&info.status) {
                 return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
+            }
+            // Only an already-established session may reuse or open a
+            // connection through normal operations; while create() is still
+            // dialing, a second caller must not race it by dialing too.
+            if info.status == SessionStatus::Connecting {
+                return Err(
+                    ErrorPayload::new("SESSION_BUSY", "session is still connecting").retryable(),
+                );
             }
             let slot = runtime.connection.lock().await;
             if let Some(connection) = slot.as_ref()
@@ -318,7 +379,7 @@ impl SessionManager {
         // close() cannot publish Closed between this check and the install:
         // it takes info.write() first and only then drains the connection slot.
         let info = runtime.info.read().await;
-        if info.status == SessionStatus::Closed {
+        if is_terminal(&info.status) {
             // close() ran while we were dialing; the new handle was never seen
             // by it, so discard it rather than resurrecting the connection.
             drop(info);
@@ -344,7 +405,7 @@ impl SessionManager {
             let info = runtime.info.read().await;
             (info.target_id.clone(), info.status.clone())
         };
-        if status == SessionStatus::Closed {
+        if is_terminal(&status) {
             return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
         }
         let config = self.config.read().await.clone();
@@ -374,9 +435,10 @@ impl SessionManager {
                 Ok(connection) => {
                     let fingerprint = connection.fingerprint().to_owned();
                     let mut info = runtime.info.write().await;
-                    if info.status == SessionStatus::Closed {
-                        // The session was closed while this dial was in flight;
-                        // do not hand back a connection close() cannot see.
+                    if is_terminal(&info.status) {
+                        // The session reached a terminal state while this dial
+                        // was in flight; do not hand back a connection close()
+                        // cannot see.
                         drop(info);
                         let _ = connection.disconnect().await;
                         return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
@@ -385,9 +447,7 @@ impl SessionManager {
                     // an in-flight exec or PTY status alone.
                     if matches!(
                         info.status,
-                        SessionStatus::Connecting
-                            | SessionStatus::Disconnected
-                            | SessionStatus::Failed
+                        SessionStatus::Connecting | SessionStatus::Disconnected
                     ) {
                         info.status = SessionStatus::Ready;
                     }
@@ -406,7 +466,7 @@ impl SessionManager {
         }
         let error = last.unwrap_or_else(|| ErrorPayload::new("SSH_ERROR", "reconnect failed"));
         let mut info = runtime.info.write().await;
-        if info.status != SessionStatus::Closed {
+        if !is_terminal(&info.status) {
             info.status = SessionStatus::Disconnected;
             info.current_command = None;
             info.updated_at = Utc::now();
@@ -436,10 +496,11 @@ impl SessionManager {
     pub async fn close(&self, session_id: &str) -> ApiResult<()> {
         let runtime = self.sessions.read().await.get(session_id).cloned();
         let Some(runtime) = runtime else {
-            // Closing a session that was already closed (and therefore freed
-            // from the runtime map) is a no-op; the history stays in storage.
+            // Closing a session that already reached a terminal state (and was
+            // therefore freed from the runtime map) is a no-op; history keeps
+            // its original status and close timestamp.
             return match self.storage.session(session_id).map_err(internal)? {
-                Some(info) if info.status == SessionStatus::Closed => Ok(()),
+                Some(info) if is_terminal(&info.status) => Ok(()),
                 _ => Err(session_not_found(session_id)),
             };
         };
@@ -451,7 +512,7 @@ impl SessionManager {
             // upsert failure leaves the session retryable instead of half
             // closed: a later close() must not skip the pending write.
             // A retry of close keeps the first close timestamp.
-            if info.status != SessionStatus::Closed {
+            if !is_terminal(&info.status) {
                 let mut next = info.clone();
                 next.status = SessionStatus::Closed;
                 next.current_command = None;
@@ -533,8 +594,13 @@ impl SessionManager {
         // this request report SESSION_BUSY instead of SESSION_CLOSED.
         {
             let info = runtime.info.read().await;
-            if info.status == SessionStatus::Closed {
+            if is_terminal(&info.status) {
                 return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
+            }
+            if info.status == SessionStatus::Connecting {
+                return Err(
+                    ErrorPayload::new("SESSION_BUSY", "session is still connecting").retryable(),
+                );
             }
             if !background && foreground.is_some() {
                 return Err(ErrorPayload::new(
@@ -590,7 +656,7 @@ impl SessionManager {
             // remote side: report it normally and leave the session Closed
             // instead of pretending the command never started. run_exec still
             // carries the command to a terminal state in storage.
-            if info.status != SessionStatus::Closed && !background {
+            if !is_terminal(&info.status) && !background {
                 info.status = SessionStatus::ExecRunning;
                 info.current_command = Some(command.into());
                 info.last_exit_code = None;
@@ -662,6 +728,9 @@ impl SessionManager {
             .map(|value| value.output_bytes)
             .unwrap_or_default();
         let _ = self.storage.update_command(&command);
+        if let Ok(mut value) = runtime.command_output_at.lock() {
+            value.remove(&command.id);
+        }
         if let Ok(mut value) = runtime.last_activity.lock() {
             *value = Instant::now();
         }
@@ -679,7 +748,7 @@ impl SessionManager {
             }
             drop(foreground);
             let mut info = runtime.info.write().await;
-            if info.status != SessionStatus::Closed {
+            if !is_terminal(&info.status) {
                 info.status = if interrupted {
                     SessionStatus::Disconnected
                 } else {
@@ -882,8 +951,13 @@ impl SessionManager {
         let mut foreground = runtime.foreground.lock().await;
         {
             let info = runtime.info.read().await;
-            if info.status == SessionStatus::Closed {
+            if is_terminal(&info.status) {
                 return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
+            }
+            if info.status == SessionStatus::Connecting {
+                return Err(
+                    ErrorPayload::new("SESSION_BUSY", "session is still connecting").retryable(),
+                );
             }
             if foreground.is_some() {
                 return Err(ErrorPayload::new(
@@ -913,9 +987,9 @@ impl SessionManager {
         drop(foreground);
         {
             let mut info = runtime.info.write().await;
-            if info.status == SessionStatus::Closed {
-                // The session was closed while the PTY was being opened; drop
-                // the channel instead of resurrecting it as PtyOpen.
+            if is_terminal(&info.status) {
+                // The session ended while the PTY was being opened; drop the
+                // channel instead of resurrecting it as PtyOpen.
                 drop(info);
                 {
                     let mut slot = runtime.foreground.lock().await;
@@ -951,32 +1025,47 @@ impl SessionManager {
             }
             self.record(&runtime, None, StreamKind::Pty, data);
         }
-        // Only claim the PTY is gone if it is still ours: an explicit
-        // `ssh_shell_close` already took the slot and means the end was intended.
-        let intentional = {
-            let mut foreground = runtime.foreground.lock().await;
-            match &*foreground {
-                Some(Foreground::Pty { id, .. }) if id == &pty_id => {
-                    *foreground = None;
-                    false
-                }
-                _ => true,
-            }
-        };
-        if !intentional {
-            self.discard_connection(&runtime).await;
+        self.finish_pty_session(&runtime, &pty_id).await;
+    }
+
+    /// Applies the session transition when a PTY reader ends.
+    ///
+    /// The slot tells us what happened: still ours means the transport dropped
+    /// unexpectedly; already cleared means `shell_close` ended it on purpose;
+    /// anything else means a newer PTY or foreground exec owns the session now
+    /// and this old reader must not touch its status.
+    async fn finish_pty_session(&self, runtime: &Arc<SessionRuntime>, pty_id: &str) {
+        let mut foreground = runtime.foreground.lock().await;
+        let ours = matches!(&*foreground, Some(Foreground::Pty { id, .. }) if id == pty_id);
+        if !ours && foreground.is_some() {
+            // A newer foreground task replaced this PTY; leave its state alone.
+            drop(foreground);
+            runtime
+                .events_tx
+                .send_modify(|value| *value = value.wrapping_add(1));
+            return;
         }
+        if ours {
+            *foreground = None;
+        }
+        // Hold the foreground lock across the status update so a new PTY or
+        // exec cannot slip in between the ownership check and the write.
         let mut info = runtime.info.write().await;
-        if info.status != SessionStatus::Closed {
-            info.status = if intentional {
-                SessionStatus::Idle
-            } else {
+        if !is_terminal(&info.status) {
+            info.status = if ours {
                 SessionStatus::Disconnected
+            } else {
+                SessionStatus::Idle
             };
             info.current_command = None;
             info.updated_at = Utc::now();
             let _ = self.storage.upsert_session(&info);
         }
+        drop(info);
+        if ours {
+            self.discard_connection(runtime).await;
+        }
+        drop(foreground);
         runtime
             .events_tx
             .send_modify(|value| *value = value.wrapping_add(1));
@@ -1010,11 +1099,17 @@ impl SessionManager {
     pub async fn shell_close(&self, session_id: &str) -> ApiResult<()> {
         let runtime = self.runtime(session_id).await?;
         let mut foreground = runtime.foreground.lock().await;
-        if let Some(Foreground::Pty { writer, .. }) = foreground.take() {
-            writer.close().await.map_err(classify_error)
-        } else {
-            Err(ErrorPayload::new("PTY_NOT_OPEN", "session has no open PTY"))
-        }
+        // Check the slot before taking it: `take()` on an Exec slot would
+        // silently drop the foreground registration and its cancel token while
+        // the command keeps running, letting a second exec bypass SESSION_BUSY.
+        // Keep the lock until the writer is closed so a new foreground task
+        // cannot enter the gap and lose its state to the old PTY reader.
+        let writer = match &*foreground {
+            Some(Foreground::Pty { writer, .. }) => Arc::clone(writer),
+            _ => return Err(ErrorPayload::new("PTY_NOT_OPEN", "session has no open PTY")),
+        };
+        *foreground = None;
+        writer.close().await.map_err(classify_error)
     }
 
     pub async fn shell_read(
@@ -1153,7 +1248,8 @@ impl SessionManager {
             let Some(runtime) = sessions.get(&summary.session_id) else {
                 continue;
             };
-            summary.seconds_since_last_output = seconds_since_output(Some(runtime));
+            summary.seconds_since_last_output =
+                seconds_since_command_output(Some(runtime), &summary.id);
         }
         Ok(summaries)
     }
@@ -1164,9 +1260,17 @@ impl SessionManager {
         let _ = self.storage.cleanup(config.retention_days);
         let sessions: Vec<_> = self.sessions.read().await.values().cloned().collect();
         for runtime in sessions {
-            if runtime.info.read().await.status == SessionStatus::Closed {
+            let status = runtime.info.read().await.status.clone();
+            if status == SessionStatus::Closed {
                 // `close()` normally drops a closed runtime from the map; skip
                 // it here so a stray entry can never be re-closed every tick.
+                continue;
+            }
+            if matches!(status, SessionStatus::Failed | SessionStatus::Interrupted) {
+                // A stray terminal runtime has no work left; clean it up with
+                // the same path as a normal close, which preserves its history.
+                let id = runtime.info.read().await.id.clone();
+                let _ = self.close(&id).await;
                 continue;
             }
             let elapsed = runtime
@@ -1220,8 +1324,18 @@ impl SessionManager {
                 }
             }
         }
+        let now = Instant::now();
         if let Ok(mut value) = runtime.last_output_at.lock() {
-            *value = Some(Instant::now());
+            *value = Some(now);
+        }
+        if let Some(command_id) = command_id
+            && let Ok(mut value) = runtime.command_output_at.lock()
+        {
+            if let Some(existing) = value.get_mut(command_id) {
+                *existing = now;
+            } else {
+                value.insert(command_id.to_owned(), now);
+            }
         }
         // Announced only after the event is readable, so a blocked poller never
         // wakes to an empty page.
@@ -1233,11 +1347,11 @@ impl SessionManager {
         if let Some(runtime) = self.sessions.read().await.get(id).cloned() {
             return Ok(runtime);
         }
-        // A session closed by `close()` is freed from the map but kept in
-        // storage as history; report the same SESSION_CLOSED a live Close
-        // produced instead of pretending it never existed.
+        // A session that reached a terminal state is freed from the map but
+        // kept in storage as history; report the same SESSION_CLOSED a live
+        // Close produced instead of pretending it never existed.
         if let Some(info) = self.storage.session(id).map_err(internal)?
-            && info.status == SessionStatus::Closed
+            && is_terminal(&info.status)
         {
             return Err(ErrorPayload::new("SESSION_CLOSED", "session is closed"));
         }
@@ -1837,6 +1951,7 @@ pub fn events_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aissh_config::{Auth, Target};
 
     #[tokio::test]
     async fn traces_historical_session_without_a_runtime() {
@@ -2001,6 +2116,7 @@ mod tests {
             live_tail_dropped: AtomicBool::new(false),
             last_activity: StdMutex::new(Instant::now()),
             last_output_at: StdMutex::new(None),
+            command_output_at: StdMutex::new(HashMap::new()),
             live_events: StdMutex::new(VecDeque::new()),
             events_tx: watch::channel(0).0,
         })
@@ -2259,6 +2375,351 @@ mod tests {
                 .any(|warning| warning.contains("whether the remote process started is unknown")),
             "{:?}",
             page.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn another_commands_output_does_not_make_a_quiet_command_look_active() {
+        let (manager, runtime, command_id) = manager_with_running_command(1).await;
+        let other = CommandInfo {
+            id: "other-command".into(),
+            session_id: "live-session".into(),
+            command: "background".into(),
+            status: CommandStatus::Running,
+            exit_code: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            last_sequence: 0,
+            recording_truncated: false,
+            output_bytes: 0,
+        };
+        manager.storage.insert_command(&other).unwrap();
+
+        manager.record(
+            &runtime,
+            Some("other-command"),
+            StreamKind::Stdout,
+            b"noise".to_vec(),
+        );
+        let page = manager
+            .command_poll(&command_id, 0, 64 * 1024, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.progress.seconds_since_last_output, None,
+            "a command that never produced output must not inherit another command's timestamp"
+        );
+
+        let summaries = manager.commands(None, false, 50).await.unwrap();
+        let summary = summaries.iter().find(|item| item.id == command_id).unwrap();
+        assert_eq!(summary.seconds_since_last_output, None);
+
+        manager.record(
+            &runtime,
+            Some(&command_id),
+            StreamKind::Stdout,
+            b"mine".to_vec(),
+        );
+        let page = manager
+            .command_poll(&command_id, 0, 64 * 1024, 0)
+            .await
+            .unwrap();
+        assert!(
+            page.progress.seconds_since_last_output.is_some(),
+            "the command sees its own output"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_runtime_cannot_be_revived_or_reused() {
+        let (manager, runtime) = manager_with_idle_session("terminal-session").await;
+        {
+            let mut info = runtime.info.write().await;
+            info.status = SessionStatus::Failed;
+            manager.storage.upsert_session(&info).unwrap();
+        }
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("terminal-session".into(), Arc::clone(&runtime));
+
+        let error = manager
+            .connection_for(&runtime)
+            .await
+            .err()
+            .expect("a failed runtime must not hand out a connection");
+        assert_eq!(error.code, "SESSION_CLOSED");
+        let error = manager
+            .exec_start("terminal-session", "true", None, BTreeMap::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "SESSION_CLOSED");
+        let error = manager
+            .shell_open("terminal-session", 80, 24, "xterm")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "SESSION_CLOSED");
+
+        // close() cancels nothing here, frees the runtime and keeps history.
+        manager.close("terminal-session").await.unwrap();
+        assert!(
+            !manager
+                .sessions
+                .read()
+                .await
+                .contains_key("terminal-session")
+        );
+        assert_eq!(
+            manager
+                .storage
+                .session("terminal-session")
+                .unwrap()
+                .unwrap()
+                .status,
+            SessionStatus::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn operations_while_create_is_still_connecting_report_busy() {
+        let storage = Arc::new(Storage::open(std::path::Path::new(":memory:"), 1).unwrap());
+        let runtime = test_runtime("connecting-session", false);
+        {
+            let mut info = runtime.info.write().await;
+            info.status = SessionStatus::Connecting;
+        }
+        storage
+            .upsert_session(&runtime.info.read().await.clone())
+            .unwrap();
+        let manager = SessionManager::new(
+            Config::default_config(),
+            Paths::under(PathBuf::from("/unused")),
+            storage,
+        );
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("connecting-session".into(), Arc::clone(&runtime));
+
+        let error = manager
+            .exec_start("connecting-session", "true", None, BTreeMap::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "SESSION_BUSY");
+        assert!(error.retryable);
+        let error = manager
+            .shell_open("connecting-session", 80, 24, "xterm")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "SESSION_BUSY");
+    }
+
+    #[tokio::test]
+    async fn a_stale_pty_reader_does_not_overwrite_a_new_foreground_task() {
+        let (manager, runtime) = manager_with_idle_session("pty-session").await;
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("pty-session".into(), Arc::clone(&runtime));
+
+        // A newer exec owns the foreground and the session status.
+        {
+            let mut info = runtime.info.write().await;
+            info.status = SessionStatus::ExecRunning;
+            info.current_command = Some("new command".into());
+        }
+        *runtime.foreground.lock().await = Some(Foreground::Exec {
+            command_id: "new-command".into(),
+            cancel: CancellationToken::new(),
+        });
+
+        manager.finish_pty_session(&runtime, "old-pty").await;
+
+        let info = runtime.info.read().await;
+        assert_eq!(info.status, SessionStatus::ExecRunning);
+        assert_eq!(info.current_command.as_deref(), Some("new command"));
+        assert!(matches!(
+            &*runtime.foreground.lock().await,
+            Some(Foreground::Exec { command_id, .. }) if command_id == "new-command"
+        ));
+    }
+
+    #[tokio::test]
+    async fn shell_close_leaves_a_running_foreground_exec_alone() {
+        let (manager, runtime) = manager_with_idle_session("busy-session").await;
+        let cancel = CancellationToken::new();
+        *runtime.foreground.lock().await = Some(Foreground::Exec {
+            command_id: "running-command".into(),
+            cancel: cancel.clone(),
+        });
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("busy-session".into(), Arc::clone(&runtime));
+
+        let error = manager.shell_close("busy-session").await.unwrap_err();
+        assert_eq!(error.code, "PTY_NOT_OPEN");
+        assert!(
+            matches!(
+                &*runtime.foreground.lock().await,
+                Some(Foreground::Exec { command_id, .. }) if command_id == "running-command"
+            ),
+            "shell_close must not take the Exec slot"
+        );
+        manager.command_cancel("running-command").await.unwrap();
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn closing_a_live_terminal_runtime_cancels_work_and_preserves_history() {
+        let (manager, runtime) = manager_with_idle_session("terminal-live").await;
+        {
+            let mut info = runtime.info.write().await;
+            info.status = SessionStatus::Interrupted;
+            info.current_command = Some("leftover".into());
+            manager.storage.upsert_session(&info).unwrap();
+        }
+        let cancel = CancellationToken::new();
+        *runtime.foreground.lock().await = Some(Foreground::Exec {
+            command_id: "leftover-command".into(),
+            cancel: cancel.clone(),
+        });
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("terminal-live".into(), Arc::clone(&runtime));
+
+        manager.close("terminal-live").await.unwrap();
+
+        assert!(cancel.is_cancelled(), "close still cancels lingering work");
+        assert!(!manager.sessions.read().await.contains_key("terminal-live"));
+        let stored = manager.storage.session("terminal-live").unwrap().unwrap();
+        assert_eq!(stored.status, SessionStatus::Interrupted);
+    }
+
+    #[tokio::test]
+    async fn closing_a_historical_terminal_session_is_idempotent() {
+        let storage = Arc::new(Storage::open(std::path::Path::new(":memory:"), 1).unwrap());
+        for status in [
+            SessionStatus::Closed,
+            SessionStatus::Interrupted,
+            SessionStatus::Failed,
+        ] {
+            let session = SessionInfo {
+                id: format!("history-{status:?}"),
+                target_id: "t".into(),
+                target_name: "T".into(),
+                purpose: "p".into(),
+                client_name: "c".into(),
+                status: status.clone(),
+                current_command: None,
+                last_exit_code: None,
+                recording_truncated: false,
+                host_fingerprint: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                closed_at: Some(Utc::now()),
+            };
+            storage.upsert_session(&session).unwrap();
+            let manager = SessionManager::new(
+                Config::default_config(),
+                Paths::under(PathBuf::from("/unused")),
+                Arc::clone(&storage),
+            );
+            manager.close(&session.id).await.unwrap();
+            let stored = storage.session(&session.id).unwrap().unwrap();
+            assert_eq!(stored.status, status, "close must not rewrite history");
+            assert_eq!(stored.closed_at, session.closed_at);
+        }
+        let manager = SessionManager::new(
+            Config::default_config(),
+            Paths::under(PathBuf::from("/unused")),
+            storage,
+        );
+        assert_eq!(
+            manager.close("missing-session").await.unwrap_err().code,
+            "SESSION_NOT_FOUND"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_frees_the_runtime_and_keeps_failed_history() {
+        let storage = Arc::new(Storage::open(std::path::Path::new(":memory:"), 1).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut config = Config::default_config();
+        config.connect_timeout_seconds = 1;
+        config.reconnect_attempts = 1;
+        config.targets.push(Target {
+            id: "unreachable".into(),
+            name: "Unreachable".into(),
+            host: "127.0.0.1".into(),
+            port,
+            username: "nobody".into(),
+            auth: Auth::Password {
+                password: "unused".into(),
+            },
+        });
+        let manager = SessionManager::new(
+            config,
+            Paths::under(PathBuf::from("/unused")),
+            Arc::clone(&storage),
+        );
+
+        let error = manager
+            .create("unreachable", "connect test", "test")
+            .await
+            .expect_err("connecting to a closed port must fail");
+        assert_eq!(error.code, "SSH_ERROR");
+        assert!(
+            manager.sessions.read().await.is_empty(),
+            "a failed create must free its runtime"
+        );
+        let sessions = storage.sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].status, SessionStatus::Failed);
+        let failed_closed_at = sessions[0].closed_at.expect("failure records a close time");
+
+        manager.reap_idle().await;
+        let after = storage.session(&sessions[0].id).unwrap().unwrap();
+        assert_eq!(after.status, SessionStatus::Failed);
+        assert_eq!(after.closed_at, Some(failed_closed_at));
+    }
+
+    #[tokio::test]
+    async fn reap_idle_frees_a_stray_failed_runtime_without_rewriting_history() {
+        let (manager, runtime) = manager_with_idle_session("failed-session").await;
+        {
+            let mut info = runtime.info.write().await;
+            info.status = SessionStatus::Failed;
+        }
+        manager
+            .storage
+            .upsert_session(&runtime.info.read().await.clone())
+            .unwrap();
+        manager
+            .sessions
+            .write()
+            .await
+            .insert("failed-session".into(), Arc::clone(&runtime));
+
+        manager.reap_idle().await;
+
+        assert!(!manager.sessions.read().await.contains_key("failed-session"));
+        assert_eq!(
+            manager
+                .storage
+                .session("failed-session")
+                .unwrap()
+                .unwrap()
+                .status,
+            SessionStatus::Failed
         );
     }
 
